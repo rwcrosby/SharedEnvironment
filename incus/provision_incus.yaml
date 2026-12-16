@@ -34,7 +34,11 @@
       name: "{{ the_user }}"
       append: true
       groups: ['sudo']
-      password: "{{ 'furbrain'|password_hash('sha512') }}"
+      # No password login: access is by ssh key plus passwordless sudo (below).
+      # '!' is a locked password. update_password keeps a re-run from touching an
+      # account that already exists.
+      password: '!'
+      update_password: on_create
       shell: /usr/bin/zsh
 
   - name: Allow me to use sudo without needing a password

@@ -3,7 +3,8 @@
 - hosts: all
   vars:
     ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
-    ansible_ssh_pass: furbrain
+    # No password in the repo. Run with --ask-pass (-k) to be prompted for the
+    # target's initial ssh password.
   tasks:
   
   - name: Setup key
