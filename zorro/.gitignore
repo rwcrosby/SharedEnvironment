@@ -1,0 +1,7 @@
+# This repository is PUBLIC. Nothing captured from zorro is committed.
+# Captured config contains credentials (NUT, MQTT) and host keys.
+capture/
+*.bak
+*.bak-*
+*.orig
+*.retry

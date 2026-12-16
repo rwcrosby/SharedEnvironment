@@ -1,0 +1,71 @@
+---
+# Facts about zorro that Ansible asserts and, later, templates from.
+# Sources: the Obsidian notes "Server Storage", "HowTo - zorro Remote Unlock",
+# "HowTo - UPS Orderly Shutdown", "HowTo - Local DNS Resolution", and spot checks
+# of the live host on 2026-12-16. Nothing secret belongs here: secrets come from
+# 1Password lookups (community.general.onepassword, vault "Shared").
+#
+# NEVER use /dev/sdX anywhere. Device letters on this host have moved four times.
+
+# ---- ZFS ------------------------------------------------------------------
+zorro_pools: [zorro, incus1]
+# Pools that must never be imported here. naspool1 belongs to winston.
+# (verify.yaml also fails on ANY pool not listed above, e.g. rentpool.)
+forbidden_pools: [naspool1]
+
+# ---- Boot chain -----------------------------------------------------------
+boot_partuuid: c8f8343c-b005-4674-919a-b067f778fe58   # /boot, on the WD Blue
+efi_partuuid: 6f037c1b-7436-4d6d-830f-0a1b27532b26    # /boot/efi, same disk
+
+# ---- Remote unlock --------------------------------------------------------
+dongle_uuid: 78fc258d-0de4-47db-b956-52cd306cc19e
+dropbear_options: '-p 222 -s -j -k -I 180'
+grub_ip_cmdline: 'ip=192.168.23.3::192.168.23.1:255.255.255.0:zorro:eno3:off'
+# Regexes that must each match something in lsinitramfs output
+initramfs_required:
+  - 'scripts/init-premount/dropbear'
+  - 'sbin/dropbear$'
+  - 'usr/bin/zfsunlock'
+  - '\.ssh/authorized_keys$'
+  - 'initramfs-tools-load-key\.d/usb-dongle'
+# Public-key fingerprints of the initramfs dropbear host keys, recorded
+# 2026-12-16. They must never change: a change means the keys were regenerated.
+dropbear_host_keys:
+  dropbear_ecdsa_host_key: 'SHA256:AdCIwJgovfT58Q23FwbMuC4ed0snV9pqphY4JRF9DTQ'
+  dropbear_ed25519_host_key: 'SHA256:FkkNNmwn8YE1D79ptvRAit/xBQAjW9mxePBcNT35Ucw'
+  dropbear_rsa_host_key: 'SHA256:kxdCGoM8l4ZCJvYpvMNANePw/q3MAUG91oug56Pxe4M'
+
+# ---- Incus ----------------------------------------------------------------
+incus_storage_pool: data1
+incus_key_unit: zfs-load-key@incus1.service
+
+# ---- UPS / NUT ------------------------------------------------------------
+ups_name: zorro-ups
+# Exactly these, never 0.0.0.0. The second one moves to 192.168.11.3 when the
+# VLAN-aware bridge plan finishes its Phase 5.
+upsd_listen: ['127.0.0.1:3493', '192.168.17.3:3493']
+
+# ---- Network --------------------------------------------------------------
+# These change when the VLAN-aware bridge plan lands (br3 -> br0.4, via 192.168.11.1).
+default_route: { dev: br3, via: 192.168.17.1 }
+resolver_nameservers: ['192.168.11.1']
+resolver_search: human.home
+expected_ip_forward: '0'
+# Flip to true once 2026-10 zorro VLAN-Aware Bridge Phase 3 is done
+expect_vlan_aware_bridge: false
+trunk_vlans: ['3', '4', '5']   # never 23 (mgmt)
+
+# ---- Disks (by-id only) ---------------------------------------------------
+# smartd.conf and smart-to-mqtt.conf must each list exactly these.
+smart_disks:
+  - { by_id: /dev/disk/by-id/ata-WD_Blue_SA510_2.5_4TB_253221D00108,      label: boot SSD }
+  - { by_id: /dev/disk/by-id/ata-Samsung_SSD_870_EVO_4TB_S757NL0Y501333J, label: mirror SSD }
+  - { by_id: /dev/disk/by-id/ata-ST8000VN0022-2EL112_ZA17C96C,            label: nashdd1 }
+  - { by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR0808PK,           label: nashdd2 }
+  - { by_id: /dev/disk/by-id/ata-ST8000NT001-3LZ101_WWZBTHJ2,             label: nashdd5 }
+  - { by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR08PUNK,           label: nashdd4 }
+
+# ---- Key file -------------------------------------------------------------
+# Currently 644. WARN, not FAIL, until Phase 6 changes it.
+incus_key_file: /etc/zfs/incus-key.txt
+incus_key_file_wanted: '600 root:root'

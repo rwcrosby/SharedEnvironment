@@ -1,0 +1,12 @@
+# zorro: Dell PowerEdge R740xd, Debian 13, ZFS root. See the Obsidian note "HowTo - Ansible".
+#
+# Connect over the management address (eno3, mgmt.home), never zorro.human.home.
+# The network role manages the bridges that the other addresses sit on, so a bad
+# push there would cut off its own connection.
+metal:
+  hosts:
+    zorro:
+      ansible_host: 192.168.23.3
+      ansible_user: rcrosby
+      ansible_become: true
+      ansible_python_interpreter: /usr/bin/python3

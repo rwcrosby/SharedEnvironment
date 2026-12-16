@@ -1,0 +1,256 @@
+---
+# capture.yaml - pull the live configuration of zorro into the repo, read-only.
+#
+#   (umask 077; ansible-playbook capture.yaml)
+#
+# Writes ONLY on the controller, under zorro/capture/<date>/ , which is
+# git-ignored. This repository is PUBLIC: nothing under capture/ is ever
+# committed. Roles are then written from these files, not from the notes.
+#
+#   capture/<date>/files/<host>/<abs path>     ordinary config
+#   capture/<date>/secret/<host>/<abs path>    files that contain credentials
+#   capture/<date>/commands/<name>.txt         output of read-only commands
+#   capture/<date>/MANIFEST.sha256             checksums of every captured file
+#
+# NEVER captured: /etc/zfs/incus-key.txt, dropbear private host keys,
+# *.bak*, *.orig, /root/*, /etc/shadow.
+#
+# Nothing here changes zorro. Every task is check_mode: false so a --check run
+# still captures, and none of them reports "changed" on the host.
+
+- name: Capture zorro
+  hosts: metal
+  gather_facts: false
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+  vars:
+    capture_date: "{{ lookup('pipe', 'date +%F') }}"
+    capture_root: "{{ playbook_dir }}/capture/{{ capture_date }}"
+
+    # Bash globs, expanded on zorro. Regular files only; symlinks are skipped
+    # (the real target is captured under its own path where it matters).
+    file_globs:
+      # network
+      - /etc/network/interfaces
+      - /etc/network/interfaces.d/*
+      - /etc/NetworkManager/NetworkManager.conf
+      - /etc/NetworkManager/conf.d/*
+      - /etc/hosts
+      - /etc/hostname
+      - /etc/resolv.conf
+      # boot and remote unlock (public material only)
+      - /etc/default/grub
+      - /etc/default/grub.d/*
+      - /etc/fstab
+      - /etc/dropbear/initramfs/dropbear.conf
+      - /etc/dropbear/initramfs/authorized_keys
+      - /etc/dropbear/initramfs/*.pub
+      - /etc/zfs/initramfs-tools-load-key.d/*
+      - /etc/initramfs-tools/initramfs.conf
+      - /etc/initramfs-tools/modules
+      - /etc/initramfs-tools/conf.d/*
+      - /etc/initramfs-tools/hooks/*
+      - /etc/modules
+      - /etc/modules-load.d/*
+      - /etc/modprobe.d/*
+      # ZFS, sanoid, Incus
+      - /etc/default/zfs
+      - /etc/zfs/zed.d/zed.rc
+      - /etc/sanoid/*
+      - /etc/cron.d/*
+      - /etc/sudoers.d/*
+      # NUT, firewall, udev
+      - /etc/nut/nut.conf
+      - /etc/nut/ups.conf
+      - /etc/nut/upsd.conf
+      - /etc/nut/upssched.conf
+      - /etc/nut/upssched-cmd
+      - /etc/udev/rules.d/*
+      - /etc/nftables.conf
+      - /etc/nftables.d/*
+      # SMART and the MQTT publishers
+      - /etc/smartd.conf
+      - /etc/default/smartmontools
+      - /etc/smartmontools/run.d/*
+      - /usr/local/sbin/*
+      - /usr/local/bin/*
+      # apt
+      - /etc/apt/sources.list
+      - /etc/apt/sources.list.d/*
+      - /etc/apt/preferences.d/*
+      - /etc/apt/keyrings/*
+      - /usr/share/keyrings/dell-openmanage.gpg
+      # time, sysctl, ssh, mail
+      - /etc/systemd/timesyncd.conf
+      - /etc/systemd/timesyncd.conf.d/*
+      - /etc/sysctl.conf
+      - /etc/sysctl.d/*
+      - /etc/ssh/sshd_config
+      - /etc/ssh/sshd_config.d/*
+      - /etc/exim4/update-exim4.conf.conf
+      # local systemd units and every drop-in
+      - /etc/systemd/system/*.service
+      - /etc/systemd/system/*.timer
+      - /etc/systemd/system/*.mount
+      - /etc/systemd/system/*.socket
+      - /etc/systemd/system/*.d/*
+
+    secret_globs:
+      - /etc/nut/upsd.users
+      - /etc/nut/upsmon.conf
+      - /etc/smart-to-mqtt.conf
+      - /etc/zfs-to-mqtt.conf
+      - /etc/NetworkManager/system-connections/*
+
+    # Anything matching this is dropped even if a glob picked it up.
+    exclude_re: '(\.bak|\.orig|\.dpkg-[a-z]+|~)(-[0-9]+)?$|\.bak-|_host_key$|incus-key|\.retry$|^/root/'
+
+    commands:
+      - { name: os,               cmd: 'cat /etc/os-release; echo; uname -a; echo; dpkg --print-architecture' }
+      - { name: apt-manual,       cmd: 'apt-mark showmanual | sort' }
+      - { name: dpkg-versions,    cmd: "dpkg-query -W -f='${Package} ${Version}\\n' | sort" }
+      - { name: apt-policy-repos, cmd: 'grep -rhE "^(deb|URIs|Suites)" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null' }
+      - { name: units-enabled,    cmd: 'systemctl list-unit-files --state=enabled,masked --no-pager' }
+      - { name: units-running,    cmd: 'systemctl list-units --type=service --state=running --no-pager' }
+      - { name: timers,           cmd: 'systemctl list-timers --all --no-pager' }
+      - { name: zpool-status,     cmd: 'zpool status' }
+      - { name: zfs-list,         cmd: 'zfs list -r -o name,mountpoint,canmount,encryption,keylocation,keystatus zorro incus1' }
+      - { name: zfs-local-props,  cmd: 'zfs get -H -s local -r all zorro incus1' }
+      - { name: lsblk,            cmd: 'lsblk -o NAME,SIZE,TYPE,FSTYPE,PARTUUID,UUID,MOUNTPOINTS' }
+      - { name: efibootmgr,       cmd: 'efibootmgr -v' }
+      - { name: incus-init-dump,  cmd: 'incus admin init --dump' }
+      - { name: incus-profiles,   cmd: 'incus profile list -f yaml' }
+      - { name: incus-networks,   cmd: 'incus network list -f yaml' }
+      - { name: incus-storage,    cmd: 'incus storage list -f yaml' }
+      - { name: incus-instances,  cmd: 'incus list -c nst4 -f csv' }
+      - { name: ip-addr,          cmd: 'ip -br addr; echo; ip -4 route; echo; ip -6 route; echo; bridge vlan show' }
+      - { name: nmcli,            cmd: 'nmcli device; echo; nmcli -t -f NAME,TYPE,DEVICE connection show' }
+      - { name: nft-ruleset,      cmd: 'nft list ruleset' }
+      - { name: sshd-effective,   cmd: 'sshd -T' }
+      - { name: timesync,         cmd: 'timedatectl; echo; timedatectl timesync-status' }
+      - { name: users,            cmd: "getent passwd | awk -F: '$3>=1000 && $3<65000'; echo; id rcrosby" }
+      - { name: exim-install,     cmd: "zgrep -h -E ' (install|remove|purge) exim4' /var/log/dpkg.log* 2>/dev/null | sort | head -20; echo; systemctl is-enabled exim4 2>&1; ss -H -tlnp 'sport = :25' 2>&1" }
+      - { name: root-scripts,     cmd: 'ls -l --time-style=long-iso /root/*.sh 2>&1' }
+      - { name: sanoid-state,     cmd: 'sanoid --version 2>&1 | head -1; zfs list -t snapshot -o name -s creation -r zorro | tail -3' }
+      - { name: dongle,           cmd: 'blkid -U {{ dongle_uuid }}; ls -ld /run/zorrokey 2>&1; findmnt /run/zorrokey 2>&1 | head -2' }
+      - { name: smartctl-scterc,  cmd: 'for d in {% for x in smart_disks %}{{ x.by_id }} {% endfor %}; do echo "== $d"; smartctl -d sat -l scterc "$d" 2>&1 | tail -3; done' }
+
+  tasks:
+    - name: Create capture directories (controller only)
+      ansible.builtin.file:
+        path: "{{ capture_root }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: [files, secret, commands]
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    # ---- ordinary files ----------------------------------------------------
+    - name: Expand file globs on zorro
+      ansible.builtin.shell: |
+        shopt -s nullglob
+        for f in {% for x in file_globs %}{{ x }} {% endfor %}; do
+          [ -f "$f" ] && [ ! -L "$f" ] && echo "$f"
+        done | sort -u
+      args:
+        executable: /bin/bash
+      register: file_list
+      changed_when: false
+      check_mode: false
+
+    - name: Expand secret globs on zorro
+      ansible.builtin.shell: |
+        shopt -s nullglob
+        for f in {% for x in secret_globs %}{{ x }} {% endfor %}; do
+          [ -f "$f" ] && [ ! -L "$f" ] && echo "$f"
+        done | sort -u
+      args:
+        executable: /bin/bash
+      register: secret_list
+      changed_when: false
+      check_mode: false
+
+    - name: Work out what to fetch
+      ansible.builtin.set_fact:
+        to_fetch: "{{ file_list.stdout_lines | reject('regex', exclude_re) | list }}"
+        to_fetch_secret: "{{ secret_list.stdout_lines | reject('regex', exclude_re) | list }}"
+        skipped: "{{ (file_list.stdout_lines + secret_list.stdout_lines) | select('regex', exclude_re) | list }}"
+
+    - name: Fetch ordinary files
+      ansible.builtin.fetch:
+        src: "{{ item }}"
+        dest: "{{ capture_root }}/files/"
+        flat: false
+        fail_on_missing: false
+      loop: "{{ to_fetch }}"
+      loop_control:
+        label: "{{ item }}"
+      check_mode: false
+
+    - name: Fetch files that contain credentials
+      ansible.builtin.fetch:
+        src: "{{ item }}"
+        dest: "{{ capture_root }}/secret/"
+        flat: false
+        fail_on_missing: false
+      loop: "{{ to_fetch_secret }}"
+      loop_control:
+        label: "{{ item }}"
+      check_mode: false
+
+    # ---- read-only command output -------------------------------------------
+    - name: Run read-only commands on zorro
+      ansible.builtin.shell: "{{ item.cmd }}"
+      args:
+        executable: /bin/bash
+      register: cmd_out
+      loop: "{{ commands }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Save command output (controller only)
+      ansible.builtin.copy:
+        content: |
+          # {{ item.item.cmd | replace('\n', ' ') | truncate(300) }}
+          # exit status {{ item.rc }}
+          {{ item.stdout }}
+          {% if item.stderr | length %}
+          # --- stderr ---
+          {{ item.stderr }}
+          {% endif %}
+        dest: "{{ capture_root }}/commands/{{ item.item.name }}.txt"
+        mode: "0600"
+      loop: "{{ cmd_out.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: Checksums of everything captured, as seen on zorro
+      ansible.builtin.shell: |
+        sha256sum {% for x in to_fetch + to_fetch_secret %}'{{ x }}' {% endfor %}
+      register: sums
+      changed_when: false
+      check_mode: false
+
+    - name: Write the manifest (controller only)
+      ansible.builtin.copy:
+        content: "{{ sums.stdout }}\n"
+        dest: "{{ capture_root }}/MANIFEST.sha256"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "captured {{ to_fetch | length }} files, {{ to_fetch_secret | length }} secret-bearing files, {{ cmd_out.results | length }} command outputs"
+          - "into {{ capture_root }}"
+          - "deliberately skipped by exclude_re: {{ skipped | join(', ') or 'none' }}"

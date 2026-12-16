@@ -1,0 +1,263 @@
+---
+# verify.yaml - read-only assertions about zorro.
+#
+#   ansible-playbook verify.yaml
+#
+# Changes nothing on the host. Every probe is a read-only command marked
+# changed_when/check_mode so it behaves the same under --check.
+#
+# All checks run, then a table is printed, then the play fails if any FAIL.
+# WARN never fails the run. Expected values live in host_vars/zorro/main.yaml.
+#
+# Each check is a silent-degradation case that a note in the Obsidian vault
+# records as having failed, or as able to fail, without any alert.
+
+- name: Verify zorro
+  hosts: metal
+  gather_facts: false
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+  vars:
+    # fingerprints read from the host, as {key file: SHA256:...}
+    got_fps: "{{ dict(p.dropbear_fps.stdout_lines | map('split') | list | selectattr('1', 'defined') | list) }}"
+    # name -> shell command. Output is read by the checks further down.
+    probes:
+      - { name: pools_status,   cmd: 'zpool status -x' }
+      - { name: pool_names,     cmd: 'zpool list -H -o name' }
+      - { name: keystatus,      cmd: 'zfs get -H -o name,value keystatus {{ zorro_pools | join(" ") }}' }
+      - { name: dongle,         cmd: 'blkid -U {{ dongle_uuid }}' }
+      - name: initrd_running
+        cmd: |
+          img=/boot/initrd.img-$(uname -r); echo "image $img"
+          l=$(lsinitramfs "$img") || { echo "MISSING (lsinitramfs failed)"; exit 0; }
+          for pat in {% for x in initramfs_required %}'{{ x }}' {% endfor %}; do
+            echo "$l" | grep -qE "$pat" && echo "ok $pat" || echo "MISSING $pat"; done
+      - name: initrd_newest
+        cmd: |
+          img=$(ls /boot/initrd.img-* | sort -V | tail -1); echo "image $img"
+          l=$(lsinitramfs "$img") || { echo "MISSING (lsinitramfs failed)"; exit 0; }
+          for pat in {% for x in initramfs_required %}'{{ x }}' {% endfor %}; do
+            echo "$l" | grep -qE "$pat" && echo "ok $pat" || echo "MISSING $pat"; done
+      - { name: boot_partuuid,  cmd: 'findmnt -no PARTUUID /boot' }
+      - { name: efi_partuuid,   cmd: 'findmnt -no PARTUUID /boot/efi' }
+      - { name: efi_entries,    cmd: "efibootmgr -v | grep -oE 'HD\\([0-9]+,GPT,[0-9a-fA-F-]+' | awk -F, '{print $3}' | sort -u" }
+      - { name: incus_requires, cmd: 'systemctl show incus -p Requires --value' }
+      - { name: incus_storage,  cmd: 'incus storage list -f csv' }
+      - { name: ups_status,     cmd: 'upsc {{ ups_name }}@localhost ups.status' }
+      - { name: upsd_listen,    cmd: "ss -H -tln 'sport = :3493'" }
+      - { name: nut_filter,     cmd: 'nft list table inet nut_filter' }
+      - { name: nftables_unit,  cmd: 'systemctl is-enabled nftables' }
+      - { name: resolv,         cmd: 'cat /etc/resolv.conf' }
+      - { name: default_route,  cmd: 'ip -4 route show default' }
+      - { name: ip_forward,     cmd: 'sysctl -n net.ipv4.ip_forward' }
+      - { name: smartd_active,  cmd: 'systemctl is-active smartmontools' }
+      - { name: smartd_count,   cmd: "journalctl -u smartmontools -b --no-pager | grep -oE 'Monitoring [0-9]+ ATA' | tail -1" }
+      - { name: smartd_conf,    cmd: "grep -E '^/dev/' /etc/smartd.conf | awk '{print $1}'" }
+      - { name: mqtt_conf,      cmd: "grep -E '^/dev/' /etc/smart-to-mqtt.conf | awk '{print $1}'" }
+      - { name: by_id_present,  cmd: 'ls -1 /dev/disk/by-id/' }
+      - { name: timers,         cmd: 'systemctl is-active smart-to-mqtt.timer zfs-to-mqtt.timer' }
+      - { name: key_file,       cmd: "stat -c '%a %U:%G' {{ incus_key_file }}" }
+      - { name: authkeys_mode,  cmd: "stat -c '%a' /etc/dropbear/initramfs/authorized_keys" }
+      - { name: dropbear_conf,  cmd: "grep '^DROPBEAR_OPTIONS' /etc/dropbear/initramfs/dropbear.conf" }
+      - { name: grub_cmdline,   cmd: "grep '^GRUB_CMDLINE_LINUX=' /etc/default/grub" }
+      - name: dropbear_fps
+        cmd: |
+          for k in /etc/dropbear/initramfs/dropbear_*_host_key; do
+            echo "$(basename $k) $(dropbearkey -y -f $k | awk '/Fingerprint/{print $2}')"; done
+
+  tasks:
+    - name: Run read-only probes
+      ansible.builtin.shell: "{{ item.cmd }}"
+      args:
+        executable: /bin/bash
+      register: probe_raw
+      loop: "{{ probes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Probes needing the VLAN-aware bridge
+      ansible.builtin.shell: "{{ item.cmd }}"
+      args:
+        executable: /bin/bash
+      register: probe_vlan
+      loop:
+        - { name: vlan_filtering, cmd: 'cat /sys/class/net/br0/bridge/vlan_filtering' }
+        - { name: eno2_vlans,     cmd: 'bridge -j vlan show dev eno2' }
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: expect_vlan_aware_bridge | bool
+
+    - name: Index probe results by name
+      ansible.builtin.set_fact:
+        p: "{{ dict(probe_raw.results | map(attribute='item.name') | zip(probe_raw.results)) }}"
+
+    - name: Evaluate checks
+      ansible.builtin.set_fact:
+        checks:
+          # ---- ZFS --------------------------------------------------------
+          - name: Pools healthy
+            level: FAIL
+            ok: "{{ p.pools_status.stdout | trim == 'all pools are healthy' }}"
+            detail: "{{ p.pools_status.stdout | trim | truncate(200) }}"
+          - name: Only the expected pools are imported
+            level: FAIL
+            ok: "{{ p.pool_names.stdout_lines | sort == zorro_pools | sort }}"
+            detail: "imported: {{ p.pool_names.stdout_lines | sort | join(', ') }}"
+          - name: Forbidden pools absent (naspool1 is winston's)
+            level: FAIL
+            ok: "{{ p.pool_names.stdout_lines | intersect(forbidden_pools) | length == 0 }}"
+            detail: "{{ p.pool_names.stdout_lines | intersect(forbidden_pools) | join(', ') or 'none imported' }}"
+          - name: ZFS keys loaded
+            level: FAIL
+            ok: "{{ p.keystatus.stdout_lines | select('search', '\\savailable$') | list | length == zorro_pools | length }}"
+            detail: "{{ p.keystatus.stdout_lines | join('; ') | replace('\t', '=') }}"
+          # ---- Boot / unlock ----------------------------------------------
+          - name: Key dongle present (by UUID)
+            level: FAIL
+            ok: "{{ p.dongle.rc == 0 and p.dongle.stdout | trim is match('/dev/') }}"
+            detail: "{{ p.dongle.stdout | trim or 'NOT FOUND' }} (letter is informational only)"
+          - name: Initramfs payload, running kernel
+            level: FAIL
+            ok: "{{ 'MISSING' not in p.initrd_running.stdout }}"
+            detail: "{{ p.initrd_running.stdout_lines | select('match', 'MISSING|image') | join('; ') }}"
+          - name: Initramfs payload, newest initrd (what the NEXT boot uses)
+            level: FAIL
+            ok: "{{ 'MISSING' not in p.initrd_newest.stdout }}"
+            detail: "{{ p.initrd_newest.stdout_lines | select('match', 'MISSING|image') | join('; ') }}"
+          - name: /boot on the expected PARTUUID
+            level: FAIL
+            ok: "{{ p.boot_partuuid.stdout | trim == boot_partuuid }}"
+            detail: "{{ p.boot_partuuid.stdout | trim }}"
+          - name: /boot/efi on the expected PARTUUID
+            level: FAIL
+            ok: "{{ p.efi_partuuid.stdout | trim == efi_partuuid }}"
+            detail: "{{ p.efi_partuuid.stdout | trim }}"
+          - name: Every disk-based UEFI boot entry points at the expected ESP
+            level: FAIL
+            ok: "{{ p.efi_entries.stdout_lines == [efi_partuuid] }}"
+            detail: "{{ p.efi_entries.stdout_lines | join(', ') or 'no disk boot entries' }}"
+          - name: dropbear options unchanged
+            level: FAIL
+            ok: "{{ dropbear_options in p.dropbear_conf.stdout }}"
+            detail: "{{ p.dropbear_conf.stdout | trim }}"
+          - name: GRUB ip= cmdline unchanged
+            level: FAIL
+            ok: "{{ grub_ip_cmdline in p.grub_cmdline.stdout }}"
+            detail: "{{ p.grub_cmdline.stdout | trim }}"
+          - name: dropbear authorized_keys mode 600
+            level: FAIL
+            ok: "{{ p.authkeys_mode.stdout | trim == '600' }}"
+            detail: "{{ p.authkeys_mode.stdout | trim }}"
+          - name: dropbear host keys never regenerated
+            level: FAIL
+            ok: "{{ got_fps == dropbear_host_keys }}"
+            detail: "{% for k, v in dropbear_host_keys.items() %}{{ k | replace('_host_key', '') | replace('dropbear_', '') }}: {{ 'ok' if got_fps.get(k) == v else 'CHANGED or MISSING' }}{{ '; ' if not loop.last }}{% endfor %}"
+          # ---- Incus ------------------------------------------------------
+          - name: incus waits for the incus1 key (2026-09-18 outage)
+            level: FAIL
+            ok: "{{ incus_key_unit in p.incus_requires.stdout }}"
+            detail: "{{ 'Requires includes ' ~ incus_key_unit if incus_key_unit in p.incus_requires.stdout else 'Requires lacks ' ~ incus_key_unit }}"
+          - name: Incus storage pool exists
+            level: FAIL
+            ok: "{{ p.incus_storage.stdout_lines | select('match', '^' ~ incus_storage_pool ~ ',zfs,') | list | length == 1 }}"
+            detail: "{{ p.incus_storage.stdout_lines | join('; ') }}"
+          # ---- UPS / firewall ---------------------------------------------
+          - name: UPS on line power and being watched
+            level: FAIL
+            ok: "{{ p.ups_status.rc == 0 and p.ups_status.stdout | trim is match('OL') }}"
+            detail: "{{ p.ups_status.stdout | trim or p.ups_status.stderr | trim | truncate(80) }}"
+          - name: upsd bound to exactly the expected addresses
+            level: FAIL
+            ok: "{{ p.upsd_listen.stdout | regex_findall('(\\S+:3493)\\s') | sort == upsd_listen | sort }}"
+            detail: "{{ p.upsd_listen.stdout | regex_findall('(\\S+:3493)\\s') | sort | join(', ') }}"
+          - name: nut_filter nftables table loaded
+            level: FAIL
+            ok: "{{ p.nut_filter.rc == 0 }}"
+            detail: "{{ 'loaded' if p.nut_filter.rc == 0 else p.nut_filter.stderr | trim | truncate(80) }}"
+          - name: nftables.service NOT enabled (its flush would wipe Incus)
+            level: FAIL
+            ok: "{{ p.nftables_unit.stdout | trim != 'enabled' }}"
+            detail: "{{ p.nftables_unit.stdout | trim }}"
+          # ---- Network ----------------------------------------------------
+          - name: resolv.conf has the expected nameserver and search
+            level: FAIL
+            ok: "{{ (p.resolv.stdout_lines | select('match', '^nameserver ') | map('regex_replace', '^nameserver\\s+', '') | list == resolver_nameservers) and (('search ' ~ resolver_search) in p.resolv.stdout_lines) }}"
+            detail: "{{ p.resolv.stdout_lines | select('match', '^(nameserver|search)') | join('; ') }}"
+          - name: Exactly one default route, on the expected leg
+            level: FAIL
+            ok: "{{ p.default_route.stdout_lines | length == 1 and p.default_route.stdout is search('^default via ' ~ default_route.via ~ ' dev ' ~ default_route.dev ~ '\\s') }}"
+            detail: "{{ p.default_route.stdout_lines | join('; ') }}"
+          - name: ip_forward is off (three-homed host)
+            level: FAIL
+            ok: "{{ p.ip_forward.stdout | trim == expected_ip_forward }}"
+            detail: "{{ p.ip_forward.stdout | trim }}"
+          # ---- Monitoring -------------------------------------------------
+          - name: smartd running
+            level: FAIL
+            ok: "{{ p.smartd_active.stdout | trim == 'active' }}"
+            detail: "{{ p.smartd_active.stdout | trim }}"
+          - name: smartd.conf lists exactly the expected by-id disks
+            level: FAIL
+            ok: "{{ p.smartd_conf.stdout_lines | sort == smart_disks | map(attribute='by_id') | sort }}"
+            detail: "{{ p.smartd_conf.stdout_lines | length }} lines, expected {{ smart_disks | length }}"
+          - name: smart-to-mqtt.conf lists exactly the expected by-id disks
+            level: FAIL
+            ok: "{{ p.mqtt_conf.stdout_lines | sort == smart_disks | map(attribute='by_id') | sort }}"
+            detail: "{{ p.mqtt_conf.stdout_lines | length }} lines, expected {{ smart_disks | length }}"
+          - name: Every listed disk is present
+            level: FAIL
+            ok: "{{ smart_disks | map(attribute='by_id') | map('basename') | difference(p.by_id_present.stdout_lines) | length == 0 }}"
+            detail: "missing: {{ smart_disks | map(attribute='by_id') | map('basename') | difference(p.by_id_present.stdout_lines) | join(', ') or 'none' }}"
+          - name: smartd is monitoring every disk
+            level: FAIL
+            ok: "{{ (p.smartd_count.stdout | regex_search('Monitoring (\\d+)', '\\1') | first | default('-1') | int) == smart_disks | length }}"
+            detail: "{{ p.smartd_count.stdout | trim or 'no Monitoring line this boot' }}"
+          - name: MQTT publisher timers active
+            level: FAIL
+            ok: "{{ p.timers.stdout_lines == ['active', 'active'] }}"
+            detail: "{{ p.timers.stdout_lines | join(', ') }}"
+          # ---- Known, tolerated -------------------------------------------
+          - name: incus1 key file mode (WARN until Phase 6)
+            level: WARN
+            ok: "{{ p.key_file.stdout | trim == incus_key_file_wanted }}"
+            detail: "{{ p.key_file.stdout | trim }}, wanted {{ incus_key_file_wanted }}"
+
+    - name: Add VLAN-aware bridge checks
+      ansible.builtin.set_fact:
+        checks: "{{ checks + extra }}"
+      vars:
+        pv: "{{ dict(probe_vlan.results | map(attribute='item.name') | zip(probe_vlan.results)) }}"
+        # [] when eno2 is not a bridge port yet, so a missing bridge becomes a FAIL row, not a crash
+        eno2_json: "{{ (pv.eno2_vlans.stdout | from_json) if pv.eno2_vlans.rc == 0 and pv.eno2_vlans.stdout | trim | length else [] }}"
+        eno2_vids: "{{ (eno2_json | first | default({'vlans': []})).vlans | map(attribute='vlan') | map('string') | sort }}"
+        extra:
+          - name: br0 is VLAN-aware
+            level: FAIL
+            ok: "{{ pv.vlan_filtering.stdout | trim == '1' }}"
+            detail: "vlan_filtering={{ pv.vlan_filtering.stdout | trim }}"
+          - name: Trunk carries exactly the expected VLANs (never 23)
+            level: FAIL
+            ok: "{{ eno2_vids == trunk_vlans | sort }}"
+            detail: "{{ eno2_vids | join(' ') or 'eno2 is not a bridge port' }}, expected {{ trunk_vlans | join(' ') }}"
+      when: expect_vlan_aware_bridge | bool
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: |
+          {% for c in checks %}
+          {{ 'PASS' if c.ok | bool else c.level }}  {{ c.name }}  [{{ c.detail }}]
+          {% endfor %}
+
+          {{ checks | selectattr('ok', 'equalto', true) | list | length }} pass, {{ checks | rejectattr('ok') | selectattr('level', 'equalto', 'WARN') | list | length }} warn, {{ checks | rejectattr('ok') | selectattr('level', 'equalto', 'FAIL') | list | length }} fail of {{ checks | length }}
+
+    - name: Fail if any check failed
+      ansible.builtin.fail:
+        msg: "{{ checks | rejectattr('ok') | selectattr('level', 'equalto', 'FAIL') | map(attribute='name') | list | length }} check(s) FAILED. See the report above."
+      when: checks | rejectattr('ok') | selectattr('level', 'equalto', 'FAIL') | list | length > 0
