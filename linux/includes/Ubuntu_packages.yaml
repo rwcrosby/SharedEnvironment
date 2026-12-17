@@ -26,7 +26,7 @@
 
 - name: Packages not to be installed in wsl
   become: yes
-  when: ansible_virtualization_type != "wsl" and gui_apps
+  when: ansible_facts['virtualization_type'] != "wsl" and gui_apps
   block:
 
   - name: Add brave gpg key

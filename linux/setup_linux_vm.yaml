@@ -1,10 +1,13 @@
 - name: Install stuff into linux
   hosts: localhost
   vars:
-    the_user: "{{ ansible_user_id }}"
-    # ansible_sudo_pass: "@Dilation_4750@"
-    ansible_sudo_pass: "Halbert^^279"
-    pycurrent: 3.14.4
+    the_user: "{{ ansible_facts['user_id'] }}"
+    # Install GUI applications (Brave etc). Override for a headless host with
+    #   -e '{"gui_apps": false}'
+    # Must be a real boolean: "-e gui_apps=false" arrives as a string and fails.
+    gui_apps: true
+    pycurrent: 3.15.3
+    # No sudo password in the repo. Run with -K (--ask-become-pass).
 
   tasks:
 
@@ -15,4 +18,16 @@
   - import_tasks: includes/ssh_keys.yaml
   - import_tasks: includes/config_files.yaml
   - import_tasks: includes/install_python.yaml
+  - import_tasks: includes/dev_tools.yaml
+    when: ansible_facts['os_family'] == 'RedHat'
+    tags: devtools
+  - import_tasks: includes/boot_messages.yaml
+    when: ansible_facts['os_family'] == 'RedHat'
+    tags: bootmsgs
+  - import_tasks: includes/nerd_font.yaml
+    when: gui_apps
+    tags: fonts
   - import_tasks: includes/gnome_customization.yaml
+  - import_tasks: includes/mbp2015.yaml
+    when: ansible_facts['product_name'] is search('^MacBookPro')
+    tags: mbp2015

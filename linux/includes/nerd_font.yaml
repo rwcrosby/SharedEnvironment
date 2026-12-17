@@ -1,0 +1,65 @@
+---
+
+# Hack Nerd Font, the same family used on the Mac. The zsh prompt and the
+# tmux-powerline status line draw Powerline arrows and Nerd Font icons, which
+# show as empty boxes in a terminal font without them. Fedora does not package
+# a Nerd Font, so it comes from the Nerd Fonts release, pinned and checked
+# against the SHA-256 that GitHub publishes for the asset.
+
+- name: Install Hack Nerd Font
+  vars:
+    nerd_font_version: v3.5.1
+    nerd_font_sha256: cdd389472e10e2261520140ff1b382b4f8a226af5fd0b2735b975d31151d9c3c
+    nerd_font_dir: "{{ ansible_facts['env']['HOME'] }}/.local/share/fonts/HackNerdFont"
+  block:
+
+  - name: Create the font and cache directories
+    file:
+      path: "{{ item }}"
+      state: directory
+      mode: '0755'
+    loop:
+      - "{{ nerd_font_dir }}"
+      - "{{ ansible_facts['env']['HOME'] }}/.cache/nerd-fonts"
+
+  - name: Download Hack Nerd Font
+    get_url:
+      url: "https://github.com/ryanoasis/nerd-fonts/releases/download/{{ nerd_font_version }}/Hack.tar.xz"
+      dest: "{{ ansible_facts['env']['HOME'] }}/.cache/nerd-fonts/Hack-{{ nerd_font_version }}.tar.xz"
+      checksum: "sha256:{{ nerd_font_sha256 }}"
+      mode: '0644'
+
+  - name: Unpack Hack Nerd Font
+    unarchive:
+      src: "{{ ansible_facts['env']['HOME'] }}/.cache/nerd-fonts/Hack-{{ nerd_font_version }}.tar.xz"
+      dest: "{{ nerd_font_dir }}"
+      remote_src: yes
+      creates: "{{ nerd_font_dir }}/HackNerdFontMono-Regular.ttf"
+    register: nerd_font_unpacked
+
+  - name: Refresh the font cache
+    command: fc-cache -f "{{ nerd_font_dir }}"
+    when: nerd_font_unpacked is changed
+
+# COSMIC Terminal keeps one file per setting under cosmic-config. The Mono
+# variant keeps every glyph one cell wide, which is what a terminal needs.
+- name: Look for COSMIC Terminal
+  stat:
+    path: /usr/bin/cosmic-term
+  register: cosmic_term
+
+- name: Use the Nerd Font in COSMIC Terminal
+  when: cosmic_term.stat.exists
+  block:
+
+  - name: Create the COSMIC Terminal config directory
+    file:
+      path: "{{ ansible_facts['env']['HOME'] }}/.config/cosmic/com.system76.CosmicTerm/v1"
+      state: directory
+      mode: '0755'
+
+  - name: Set the COSMIC Terminal font
+    copy:
+      dest: "{{ ansible_facts['env']['HOME'] }}/.config/cosmic/com.system76.CosmicTerm/v1/font_name"
+      content: '"Hack Nerd Font Mono"'
+      mode: '0644'

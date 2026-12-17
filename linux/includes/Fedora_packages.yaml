@@ -7,6 +7,7 @@
     pkg:
       - avahi
       - bat
+      - direnv
       - duf
       - hexyl
       - htop
@@ -19,11 +20,15 @@
       - tmux
       - zsh
 
-- name: Install direnv rpm
+- name: Enable ssh and avahi
   become: yes
-  yum:
-    pkg: "https://kojipkgs.fedoraproject.org//packages/direnv/2.32.1/6.fc39/{{ ansible_architecture }}/direnv-2.32.1-6.fc39.{{ ansible_architecture }}.rpm"
-    disable_gpg_check: yes
+  systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - sshd
+    - avahi-daemon
 
 - name: GUI Apps
   become: true
@@ -36,6 +41,8 @@
       name: BraveBrowser
       baseurl: https://brave-browser-rpm-release.s3.brave.com/$basearch
       gpgkey: https://brave-browser-rpm-release.s3.brave.com/brave-core.asc
+      gpgcheck: true
+      enabled: true
 
   - name: Install utilities
     yum:

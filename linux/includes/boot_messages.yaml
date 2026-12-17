@@ -1,0 +1,76 @@
+---
+
+# Show the kernel and systemd startup and shutdown messages instead of the
+# Plymouth splash. "rhgb" starts the splash and "quiet" hides the messages, so
+# both are removed. That alone is not enough: plymouth-start.service still runs
+# without them, and while Plymouth is running systemd sets ShowStatus=no and
+# prints no "[ OK ] Started ..." lines (seen 2026-12-17: kernel messages showed,
+# then nothing). So plymouth.enable=0 stops Plymouth starting and
+# systemd.show_status=1 makes the status lines explicit.
+# The arguments live in three places. rhgb and quiet are removed from all
+# three so a new kernel does not bring them back; the two added arguments go to
+# the boot entries and /etc/kernel/cmdline (grubby does both). GRUB_CMDLINE_LINUX
+# is left empty, which is harmless: with BLS entries it is not what new kernels
+# are built from.
+#   - the installed boot entries                (grubby)
+#   - /etc/kernel/cmdline, which seeds new kernels
+#   - GRUB_CMDLINE_LINUX in /etc/default/grub
+# Takes effect on the next boot. Undo with:
+#   grubby --update-kernel=ALL --remove-args="plymouth.enable=0 systemd.show_status=1" \
+#          --args="rhgb quiet"
+# (grubby also rewrites the other two files.)
+# Not covered: about two seconds of blank screen while the amdgpu driver takes
+# the console over from the firmware framebuffer, and the greeter covering the
+# console once it starts. Switch to a text console (Ctrl+Alt+F3) to see it.
+# grub.cfg is not regenerated: with BLS entries (GRUB_ENABLE_BLSCFG=true) the
+# arguments are read from the entries, not from grub.cfg.
+
+- name: Remove the splash and quiet arguments
+  become: yes
+  vars:
+    splash_args:
+      - rhgb
+      - quiet
+  block:
+
+  - name: Look for the arguments in the installed boot entries
+    shell: grubby --info=ALL | grep -E '^args=' | grep -cE '(^|[ "])(rhgb|quiet)([ "]|$)' || true
+    register: bls_count
+    changed_when: false
+    check_mode: no
+
+  - name: Remove them from the installed boot entries
+    command: grubby --update-kernel=ALL --remove-args="{{ splash_args | join(' ') }}"
+    when: bls_count.stdout | int > 0
+
+  - name: Remove them from /etc/kernel/cmdline
+    replace:
+      path: /etc/kernel/cmdline
+      regexp: '\s+{{ item }}\b'
+      replace: ''
+    loop: "{{ splash_args }}"
+
+  - name: Remove them from GRUB_CMDLINE_LINUX
+    replace:
+      path: /etc/default/grub
+      regexp: '^(GRUB_CMDLINE_LINUX="[^"]*?)\s*\b{{ item }}\b([^"]*")'
+      replace: '\1\2'
+    loop: "{{ splash_args }}"
+
+- name: Disable Plymouth and show systemd status on the console
+  become: yes
+  vars:
+    show_args:
+      - plymouth.enable=0
+      - systemd.show_status=1
+  block:
+
+  - name: Count boot entries that lack the arguments
+    shell: grubby --info=ALL | grep -E '^args=' | grep -vcE 'plymouth\.enable=0.*systemd\.show_status=1|systemd\.show_status=1.*plymouth\.enable=0' || true
+    register: bls_missing
+    changed_when: false
+    check_mode: no
+
+  - name: Add them to the installed boot entries
+    command: grubby --update-kernel=ALL --args="{{ show_args | join(' ') }}"
+    when: bls_missing.stdout | int > 0

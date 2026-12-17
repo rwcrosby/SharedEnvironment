@@ -1,9 +1,15 @@
 - name: Install stuff into linux with a restricted sudo
   hosts: localhost
   vars:
-    the_user: "{{ ansible_user_id }}"
-    ansible_sudo_pass: Halbert^^279
+    the_user: "{{ ansible_facts['user_id'] }}"
     pycurrent: 3.13.1
+
+  # No password in the repo: ansible_sudo_pass is prompted for at the start
+  # and is only used by includes/Ubuntu_restricted_packages.yaml.
+  vars_prompt:
+  - name: ansible_sudo_pass
+    prompt: sudo password
+    private: true
 
   tasks:
 

@@ -1,10 +1,26 @@
 ---
 
-- name: Allow current to use sudo without needing a password
-  vars:
-    ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
+# Passwordless sudo, as a drop-in rather than a line appended to /etc/sudoers.
+# A drop-in is replaced whole by this task, can be removed by deleting one
+# file, and leaves the package-owned /etc/sudoers alone.
+# The task order matters: the drop-in must exist before the old line is removed.
+
+- name: Allow current user to use sudo without needing a password
+  become: yes
+  copy:
+    dest: "/etc/sudoers.d/{{ the_user }}"
+    content: "{{ the_user }} ALL=(ALL) NOPASSWD: ALL\n"
+    owner: root
+    group: root
+    mode: '0440'
+    validate: 'visudo -cf %s'
+
+# Hosts set up by the earlier version of this file have the same rule appended
+# to /etc/sudoers. Remove it so there is one copy.
+- name: Remove the old rule appended to /etc/sudoers
   become: yes
   lineinfile:
     dest: /etc/sudoers
-    line: "{{ the_user }} ALL=(ALL) NOPASSWD: ALL"
+    regexp: '^{{ the_user | regex_escape }} ALL=\(ALL\) NOPASSWD: ALL$'
+    state: absent
     validate: 'visudo -cf %s'

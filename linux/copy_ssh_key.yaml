@@ -9,6 +9,6 @@
   
   - name: Setup key
     ansible.posix.authorized_key:
-      user: "{{ ansible_user_id }}"
+      user: "{{ ansible_facts['user_id'] }}"
       state: present
       key: "{{ lookup('file', lookup('env','HOME') + '/.ssh/id_ecdsa.pub') }}"

@@ -23,10 +23,10 @@
       - tk-dev 
       - uuid-dev 
       - zlib1g-dev
-  when: ansible_pkg_mgr == "apt"
+  when: ansible_facts['pkg_mgr'] == "apt"
 
 - name: Install Python dependencies - dnf
-  when: ansible_pkg_mgr == "dnf"
+  when: ansible_facts['pkg_mgr'] in ['dnf', 'dnf5']
   become: true
   block:
   
@@ -34,11 +34,15 @@
     dnf:
       pkg:
         - dnf-plugins-core
+        - gcc
+        - make
         - python3-virtualenv
         - python3-pip
 
   - name: Install python dependencies
     command: dnf -y builddep python3
+    # Always runs; installing already-installed build deps is a no-op.
+    changed_when: false
 
 - name: check for repo existing
   stat: 

@@ -1,0 +1,129 @@
+---
+# MacBook Pro (mid-2015) hardware fixes. Only included on MacBookPro hosts,
+# see setup_linux_vm.yaml.
+
+# Fans and power need nothing here: applesmc exposes both fans and the SMC runs
+# them itself and tuned/tuned-ppd (installed by Fedora) manages power profiles.
+# lm_sensors is just for looking.
+- name: Install temperature sensor tools
+  become: yes
+  dnf:
+    name: lm_sensors
+    state: present
+
+# Function keys act as F1-F12 without holding Fn (Fn gives the media keys).
+# hid_apple fnmode: 0 off, 1 media keys first, 2 function keys first, 3 auto
+# (the default, which behaves like media keys first on this keyboard).
+# The modprobe option makes it stick across boots; the sysfs write makes it
+# take effect now, because the module is already loaded.
+- name: Make the function keys work without Fn
+  become: yes
+  copy:
+    dest: /etc/modprobe.d/hid_apple.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by ansible (linux/includes/mbp2015.yaml)
+      options hid_apple fnmode=2
+
+# hid-apple is inside the initramfs, so the keyboard driver loads before the
+# root filesystem is mounted and reads the initramfs's own copy of
+# /etc/modprobe.d. An initramfs built before hid_apple.conf existed therefore
+# ignores it at boot. Rebuild the running kernel's initramfs when it lacks the
+# file. (New kernels pick /etc/modprobe.d up when they are built.)
+- name: Check that the running kernel's initramfs carries the option
+  become: yes
+  shell: lsinitrd /boot/initramfs-{{ ansible_facts['kernel'] }}.img | grep -q 'etc/modprobe.d/hid_apple.conf'
+  register: initrd_has_fnmode
+  changed_when: false
+  failed_when: false
+  check_mode: no
+
+- name: Rebuild the initramfs so the function key option applies at boot
+  become: yes
+  command: dracut --force /boot/initramfs-{{ ansible_facts['kernel'] }}.img {{ ansible_facts['kernel'] }}
+  when: initrd_has_fnmode.rc != 0
+
+- name: Apply the function key mode to the running kernel
+  become: yes
+  shell: |
+    f=/sys/module/hid_apple/parameters/fnmode
+    [ -w "$f" ] || exit 0
+    [ "$(cat "$f")" = 2 ] && exit 0
+    echo 2 > "$f" && echo changed
+  register: fnmode_now
+  changed_when: "'changed' in fnmode_now.stdout"
+
+# The BCM43602 wifi driver (brcmfmac) cannot enter D3 (brcmf_pcie_pm_enter_D3
+# returns -5), so a deep (S3) suspend aborts and the kernel falls back to s2idle,
+# which was seen to hang and never resume (2026-12-17). Unloading the driver
+# around sleep avoids that. Wifi comes back on resume.
+- name: Unload the brcmfmac wifi driver around suspend
+  become: yes
+  copy:
+    dest: /usr/lib/systemd/system-sleep/brcmfmac
+    owner: root
+    group: root
+    mode: '0755'
+    content: |
+      #!/bin/sh
+      # Managed by ansible (linux/includes/mbp2015.yaml)
+      case "$1" in
+        pre)
+          modprobe -r brcmfmac_wcc
+          modprobe -r brcmfmac
+          ;;
+        post)
+          modprobe brcmfmac
+          ;;
+      esac
+      exit 0
+
+- name: Restore the SELinux context on the sleep hook
+  become: yes
+  command: restorecon -v /usr/lib/systemd/system-sleep/brcmfmac
+  register: restorecon
+  changed_when: "'Relabeled' in restorecon.stdout"
+
+# Ariel sits on a dock with USB ethernet. With wifi also up it holds two leases
+# on the same subnet and its DNS name follows whichever registered last. So:
+# radio off while a wired link is up, back on when the wired link drops
+# (undocked, or after resuming without the dock).
+- name: Turn wifi off while a wired link is up
+  become: yes
+  copy:
+    dest: /etc/NetworkManager/dispatcher.d/70-wifi-off-when-wired
+    owner: root
+    group: root
+    mode: '0755'
+    content: |
+      #!/bin/sh
+      # Managed by ansible (linux/includes/mbp2015.yaml)
+      IFACE="$1"
+      ACTION="$2"
+      # Match on the interface name, not on nmcli: when a USB adapter is
+      # unplugged the device is gone and nmcli can no longer say what it was.
+      case "$IFACE" in
+        en*|eth*) ;;
+        *) exit 0 ;;
+      esac
+      case "$ACTION" in
+        up)
+          nmcli radio wifi off
+          ;;
+        down)
+          # Only bring wifi back if no other wired link is still connected.
+          if ! nmcli -t -f DEVICE,TYPE,STATE device | awk -F: -v i="$IFACE" \
+               '$2 == "ethernet" && $3 == "connected" && $1 != i { f = 1 } END { exit !f }'; then
+            nmcli radio wifi on
+          fi
+          ;;
+      esac
+      exit 0
+
+- name: Restore the SELinux context on the dispatcher script
+  become: yes
+  command: restorecon -v /etc/NetworkManager/dispatcher.d/70-wifi-off-when-wired
+  register: restorecon_nm
+  changed_when: "'Relabeled' in restorecon_nm.stdout"

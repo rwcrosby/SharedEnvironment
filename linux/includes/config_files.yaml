@@ -27,3 +27,16 @@
       ~/.ansible.cfg: 
         linux/ansible.cfg
 
+
+# tmux plugin manager. The plugins named in tmux/.tmux.tpm.conf are installed
+# headless so nobody has to press prefix + I on a new host.
+- name: Install the tmux plugin manager (tpm)
+  git:
+    repo: https://github.com/tmux-plugins/tpm
+    dest: ~/.tmux/plugins/tpm
+    depth: 1
+
+- name: Install the tmux plugins
+  command:
+    cmd: ~/.tmux/plugins/tpm/bin/install_plugins
+    creates: ~/.tmux/plugins/tmux-powerline
