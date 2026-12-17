@@ -1,0 +1,88 @@
+---
+# site.yaml - everything the notes say zorro should be. Adopted from the live host on
+# 2026-12-16, so the first goal of every role is "--check --diff reports changed=0".
+#
+#   ansible-playbook site.yaml --check --diff            # ALWAYS first, and read the diff
+#   ansible-playbook site.yaml --check --diff --tags nut
+#   ansible-playbook site.yaml                           # only after the check is clean
+#
+# Safety rules (see the Obsidian note "HowTo - Ansible"):
+#   - no reboots, and no handler restarts networking or Incus
+#   - state: present, never latest
+#   - never /dev/sdX; never enable nftables.service
+# Phase 5 roles (zfs, unlock, network) are NOT here yet.
+
+- name: zorro
+  hosts: metal
+  gather_facts: false
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+  pre_tasks:
+    - name: Read every secret from 1Password in ONE op call (only the roles that need them)
+      # One `op inject` process resolves all of op_items, so there is one approval prompt per
+      # run. The onepassword lookup used to start about four `op` processes PER lookup, which
+      # meant about twenty per run and a stream of approval prompts.
+      # Output is "<name><TAB><value>" lines, kept in memory as op_secrets, never written to disk.
+      # After idle, the 1Password app wants approval. The first call can fail with
+      # "authorization timeout" while the prompt is up, so retry for about a minute.
+      # APPROVE THE 1PASSWORD PROMPT when this task is waiting.
+      ansible.builtin.command:
+        argv: [op, inject]
+        stdin: "{% for k, t in op_items.items() %}{{ k }}\t{{ '{{' }} op://{{ op_vault }}/{{ t }}/password {{ '}}' }}\n{% endfor %}"
+      delegate_to: localhost
+      become: false
+      # The play-level PATH is for zorro (/usr/sbin etc.) and has no /opt/homebrew/bin,
+      # so this local task must use the controller's own PATH or `op` is not found.
+      environment:
+        PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}"
+      changed_when: false
+      check_mode: false
+      no_log: true
+      register: op_inject
+      failed_when: false
+      # Retry ONLY while the approval prompt is pending. A real error (wrong item title,
+      # missing vault) is permanent, so it stops at once instead of retrying six times.
+      retries: 6
+      delay: 8
+      until: op_inject.rc == 0 or 'authorization timeout' not in op_inject.stderr
+      tags: [nut, monitoring]
+
+    - name: Stop with the real reason if 1Password did not answer
+      # Safe to print: on failure op writes only an error (an item title at most) to stderr,
+      # and nothing to stdout. The task above is no_log because on SUCCESS stdout is the secrets.
+      ansible.builtin.fail:
+        msg: "op inject failed: {{ op_inject.stderr | trim }}"
+      when: op_inject.rc != 0
+      tags: [nut, monitoring]
+
+    - name: Keep the secrets in memory, and refuse to continue if any came back empty
+      ansible.builtin.set_fact:
+        op_secrets: "{{ dict(op_inject.stdout_lines | map('split', '\t', 1) | list) }}"
+      no_log: true
+      tags: [nut, monitoring]
+
+    - name: Every secret was resolved
+      ansible.builtin.assert:
+        that:
+          - op_secrets | length == op_items | length
+          - op_secrets.values() | map('length') | min >= 12
+        fail_msg: "A 1Password reference did not resolve. Check the item titles in host_vars (op_items)."
+        quiet: true
+      no_log: true
+      tags: [nut, monitoring]
+
+    - name: Recursive pre-run snapshots of both pools (skipped in --check)
+      ansible.builtin.command: "zfs snapshot -r {{ item }}@ansible-{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
+      loop: "{{ zorro_pools }}"
+      when: not ansible_check_mode
+      tags: [always]
+
+  roles:
+    - { role: apt,        tags: [apt] }
+    - { role: base,       tags: [base] }
+    - { role: sanoid,     tags: [sanoid] }
+    - { role: smart,      tags: [smart] }
+    - { role: incus_host, tags: [incus_host] }
+    - { role: monitoring, tags: [monitoring] }
+    - { role: nut,        tags: [nut] }

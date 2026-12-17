@@ -1,0 +1,25 @@
+# /etc/smartd.conf — zorro
+# Managed by hand per Systems vault: Sysadm/HowTo - System Monitoring (Phase 1), 2026-10-04.
+# Original Debian default saved as /etc/smartd.conf.orig-2026-10-04.
+#
+# One line per disk, by /dev/disk/by-id/ata-* path with -d sat.
+# Never /dev/sdX (letters move), never the megaraid,N duplicates as well (alerts would double).
+# When a disk is replaced, replace its line with the new disk's by-id path.
+# The USB unlock dongle is deliberately absent.
+
+# Defaults for every line below
+DEFAULT -a -o on -S on -n standby,q -m root -M diminishing -M exec /usr/share/smartmontools/smartd-runner
+
+# SSDs — zorro + incus1 mirrors. Short weekly (Sun), long monthly
+{% for d in smart_disks | selectattr('group', 'equalto', 'ssd') %}
+{{ d.by_id.ljust(62) }}{{ d.smartd_opts }}
+{% endfor %}
+
+# naspool1 HDDs — short weekly (Mon); long monthly, one disk per week.
+# 2026-10-10: nashdd3 (WWZ3638L) replaced by nashdd5 (WWZBTHJ2), resilvered and scrubbed clean
+# 2026-10-07. Pool ONLINE, so long tests are re-enabled. nashdd5 takes the old day-15 slot.
+# Keep long tests off whatever day the monthly naspool1 scrub runs.
+{% for d in smart_disks | selectattr('group', 'equalto', 'hdd') %}
+{{ d.by_id.ljust(62) }}{{ d.smartd_opts }}
+{% endfor %}
+

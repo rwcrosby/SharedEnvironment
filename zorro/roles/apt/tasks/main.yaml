@@ -1,0 +1,34 @@
+---
+# Repositories and their keys, exactly as they are on zorro (adopted 2026-12-16).
+# Nothing here upgrades anything: package state is "present" everywhere, never "latest".
+# NOTE: dell-openmanage.list points at an Ubuntu "jammy" suite on a Debian 13 host.
+# That is how it is today. Do not "fix" it during adoption.
+
+- name: apt keyrings directory
+  ansible.builtin.file: { path: /etc/apt/keyrings, state: directory, owner: root, group: root, mode: "0755" }
+
+- name: Repository keys
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: zabbly.asc,          dest: /etc/apt/keyrings/zabbly.asc }
+    - { src: dell-openmanage.gpg, dest: /usr/share/keyrings/dell-openmanage.gpg }
+  notify: apt update
+
+- name: Repository definitions
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: sources.list,                dest: /etc/apt/sources.list }
+    - { src: debian.sources,              dest: /etc/apt/sources.list.d/debian.sources }
+    - { src: zabbly-incus-stable.sources, dest: /etc/apt/sources.list.d/zabbly-incus-stable.sources }
+    - { src: dell-openmanage.list,        dest: /etc/apt/sources.list.d/dell-openmanage.list }
+  notify: apt update

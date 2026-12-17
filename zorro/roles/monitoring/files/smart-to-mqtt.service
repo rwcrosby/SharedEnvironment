@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish disk SMART state to MQTT (Home Assistant)
+Documentation=file:/usr/local/sbin/smart-to-mqtt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/smart-to-mqtt
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes

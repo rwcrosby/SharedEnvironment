@@ -58,14 +58,36 @@ trunk_vlans: ['3', '4', '5']   # never 23 (mgmt)
 # ---- Disks (by-id only) ---------------------------------------------------
 # smartd.conf and smart-to-mqtt.conf must each list exactly these.
 smart_disks:
-  - { by_id: /dev/disk/by-id/ata-WD_Blue_SA510_2.5_4TB_253221D00108,      label: boot SSD }
-  - { by_id: /dev/disk/by-id/ata-Samsung_SSD_870_EVO_4TB_S757NL0Y501333J, label: mirror SSD }
-  - { by_id: /dev/disk/by-id/ata-ST8000VN0022-2EL112_ZA17C96C,            label: nashdd1 }
-  - { by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR0808PK,           label: nashdd2 }
-  - { by_id: /dev/disk/by-id/ata-ST8000NT001-3LZ101_WWZBTHJ2,             label: nashdd5 }
-  - { by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR08PUNK,           label: nashdd4 }
+  - { group: ssd, by_id: /dev/disk/by-id/ata-WD_Blue_SA510_2.5_4TB_253221D00108, label: boot SSD, smartd_opts: '-d sat -W 4,55,65 -s (S/../../7/02|L/../05/./02)' }
+  - { group: ssd, by_id: /dev/disk/by-id/ata-Samsung_SSD_870_EVO_4TB_S757NL0Y501333J, label: mirror SSD, smartd_opts: '-d sat -W 4,55,65 -s (S/../../7/03|L/../06/./02)' }
+  - { group: hdd, by_id: /dev/disk/by-id/ata-ST8000VN0022-2EL112_ZA17C96C, label: nashdd1, smartd_opts: '-d sat -W 4,45,50 -s (S/../../1/02|L/../01/./03)' }
+  - { group: hdd, by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR0808PK, label: nashdd2, smartd_opts: '-d sat -W 4,45,50 -s (S/../../1/02|L/../08/./03)' }
+  - { group: hdd, by_id: /dev/disk/by-id/ata-ST8000NT001-3LZ101_WWZBTHJ2, label: nashdd5, smartd_opts: '-d sat -W 4,45,50 -s (S/../../1/02|L/../15/./03)' }
+  - { group: hdd, by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR08PUNK, label: nashdd4, smartd_opts: '-d sat -W 4,45,50 -s (S/../../1/02|L/../22/./03)' }
 
 # ---- Key file -------------------------------------------------------------
 # Currently 644. WARN, not FAIL, until Phase 6 changes it.
 incus_key_file: /etc/zfs/incus-key.txt
 incus_key_file_wanted: '600 root:root'
+
+# ---- Secrets: 1Password items (vault Shared). Titles only, never values. ---
+op_vault: Shared
+op_items:
+  nut_upsmon_local: NUT upsmon-local on zorro.human.home
+  nut_hass:         NUT hass on zorro.human.home
+  mqtt_smart:       MQTT zorro-smart on muffin.iot.home
+  mqtt_zfs:         MQTT zorro-zfs on muffin.iot.home
+
+# ---- base role ---------------------------------------------------------------
+timezone: America/Denver
+base_packages:
+  - python3-apt
+  - efibootmgr
+  - nftables
+  - zfsutils-linux
+  - srvadmin-idracadm8      # sudo racadm, used by the UPS notes
+rcrosby_shell: /bin/zsh
+rcrosby_groups: [sudo, incus, incus-admin]
+# The only authorized key is the one on the controller (the Mac). No key text is kept in this repo;
+# the base role reads this file at run time. The file must be a PUBLIC key.
+rcrosby_authorized_key_file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/id_ecdsa.pub"

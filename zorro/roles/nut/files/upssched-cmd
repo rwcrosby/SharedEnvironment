@@ -1,0 +1,11 @@
+#!/bin/sh
+# Invoked by upssched. See /etc/nut/upssched.conf.
+case $1 in
+    onbatt-shutdown)
+        logger -t upssched-cmd "UPS on battery past threshold - initiating FSD"
+        /usr/sbin/upsmon -c fsd
+        ;;
+    *)
+        logger -t upssched-cmd "Unrecognised timer: $1"
+        ;;
+esac

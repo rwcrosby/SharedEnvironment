@@ -1,0 +1,404 @@
+#!/usr/bin/python3
+"""zfs-to-mqtt — publish ZFS pool health to MQTT for Home Assistant.
+
+Two modes:
+  (default)   State: for every pool listed in the config, publish one retained
+              JSON state document, its HA discovery documents, and a heartbeat.
+              A configured pool that is not imported is published as MISSING.
+              Run by zfs-to-mqtt.timer.
+  --event     Event: publish one ZFS event (from ZED's ZEVENT_* environment) to
+              estate/zfs/<host>/event, with a ready-to-read message. Run by
+              /etc/zfs/zed.d/all-mqtt.sh, which decides which events qualify.
+  --dry-run   Print what would be published; connect to nothing.
+
+Config: /etc/zfs-to-mqtt.conf (0600 root). See Systems vault:
+Sysadm/HowTo - System Monitoring, Phase 4.
+"""
+
+import argparse
+import configparser
+import datetime
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import syslog
+import time
+
+CONF = "/etc/zfs-to-mqtt.conf"
+DISCOVERY_PREFIX = "homeassistant"
+ZPOOL = "/usr/sbin/zpool"
+
+syslog.openlog("zfs-to-mqtt", syslog.LOG_PID, syslog.LOG_DAEMON)
+
+
+def log(msg, prio=syslog.LOG_INFO):
+    syslog.syslog(prio, msg)
+    if sys.stderr.isatty():
+        print(msg, file=sys.stderr)
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def epoch_iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def dumps(obj):
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True)
+
+
+def human_bytes(n):
+    for unit in ("B", "K", "M", "G", "T", "P"):
+        if abs(n) < 1024 or unit == "P":
+            return f"{n:.3g}{unit}" if unit != "B" else f"{n}B"
+        n /= 1024
+
+
+def human_duration(s):
+    s = int(s)
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config(path):
+    cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+    cp.optionxform = str
+    with open(path) as f:
+        cp.read_file(f)
+    mqtt_cfg = dict(cp["mqtt"])
+    pub = dict(cp["publisher"]) if cp.has_section("publisher") else {}
+    pools = dict(cp["pools"])  # pool name -> description
+    host = pub.get("host_id", socket.gethostname().split(".")[0])
+    return mqtt_cfg, host, int(pub.get("expire_after", 1800)), pools
+
+
+# --------------------------------------------------------------------------- MQTT
+# Same publisher as smart-to-mqtt: MQTT v5 + QoS 1, so an ACL denial comes back
+# as a PUBACK reason code instead of being silently dropped.
+
+class Publisher:
+    def __init__(self, cfg, client_id, dry_run=False):
+        self.dry_run = dry_run
+        self.sent, self.results, self.count = {}, {}, 0
+        if dry_run:
+            return
+        import paho.mqtt.client as mqtt
+        self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id,
+                             protocol=mqtt.MQTTv5)
+        self.c.username_pw_set(cfg["username"], cfg["password"])
+        self.conn_rc = None
+        self.c.on_connect = lambda c, u, f, rc, p: setattr(self, "conn_rc", rc)
+        self.c.on_publish = lambda c, u, mid, rc, p: self.results.__setitem__(mid, rc)
+        self.c.connect(cfg["host"], int(cfg.get("port", 1883)), keepalive=30)
+        self.c.loop_start()
+        deadline = time.monotonic() + 15
+        while self.conn_rc is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self.conn_rc is None or self.conn_rc.is_failure:
+            self.c.loop_stop()
+            raise ConnectionError(f"MQTT connect to {cfg['host']} failed: {self.conn_rc}")
+
+    def publish(self, topic, payload, retain=False):
+        data = payload if isinstance(payload, (str, bytes)) else dumps(payload)
+        self.count += 1
+        if self.dry_run:
+            print(f"{'R' if retain else '-'} {topic} {data}")
+            return
+        info = self.c.publish(topic, data, qos=1, retain=retain)
+        self.sent[info.mid] = topic
+
+    def close(self, timeout=30):
+        if self.dry_run:
+            return []
+        deadline = time.monotonic() + timeout
+        while len(self.results) < len(self.sent) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        failures = []
+        for mid, topic in self.sent.items():
+            rc = self.results.get(mid)
+            if rc is None:
+                failures.append(f"{topic}: no PUBACK")
+            elif rc.is_failure:
+                failures.append(f"{topic}: {rc}")
+        self.c.disconnect()
+        self.c.loop_stop()
+        return failures
+
+
+# --------------------------------------------------------------------------- ZFS
+
+def zpool_json(*args):
+    p = subprocess.run([ZPOOL, *args, "-j", "--json-int"], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(f"zpool {' '.join(args)}: exit {p.returncode}: {p.stderr.strip()}")
+    return json.loads(p.stdout).get("pools", {})
+
+
+def short_vdev(name):
+    """scsi-0QEMU_QEMU_HARDDISK_incus_nashdd3 -> nashdd3; ata-Model_SERIAL-part4 -> Model_SERIAL-part4."""
+    name = os.path.basename(name or "")
+    name = re.sub(r"^scsi-0QEMU_QEMU_HARDDISK_(incus_)?", "", name)
+    name = re.sub(r"^(ata|nvme|scsi|wwn)-", "", name)
+    return re.sub(r"-part\d+$", "", name)
+
+
+LEAF_TYPES = ("disk", "file")
+
+
+def scan_summary(sc):
+    if not sc or not sc.get("function"):
+        return {}
+    func, state = sc.get("function", ""), sc.get("state", "")
+    out = {
+        "scan": f"{func.lower()} {state.lower()}",
+        "scan_function": func,
+        "scan_state": state,
+        "scan_errors": sc.get("errors", 0),
+        "scan_repaired": sc.get("processed", 0),
+    }
+    if sc.get("end_time") and state != "SCANNING":
+        out["scan_end"] = epoch_iso(sc["end_time"])
+        if sc.get("start_time"):
+            out["scan_duration"] = human_duration(sc["end_time"] - sc["start_time"])
+    if state == "SCANNING" and sc.get("to_examine"):
+        out["scan_progress"] = round(100 * sc.get("issued", 0) / sc["to_examine"], 1)
+    return out
+
+
+def pool_state(name, st, ls):
+    """Reduce zpool status/list JSON for one pool to the published state document."""
+    if st is None:
+        return {"health": "MISSING", "problem": True, "time": now_iso(),
+                "not_online": [], "status": f"pool {name} is not imported"}
+    vdevs = st.get("vdevs", {})
+    leaves = [(k, v) for k, v in vdevs.items() if v.get("vdev_type") in LEAF_TYPES]
+    s = {
+        "health": st.get("state"),
+        "problem": st.get("state") != "ONLINE",
+        "read_errors": sum(int(v.get("read_errors") or 0) for _, v in leaves),
+        "write_errors": sum(int(v.get("write_errors") or 0) for _, v in leaves),
+        "checksum_errors": sum(int(v.get("checksum_errors") or 0) for _, v in leaves),
+        "data_errors": int(st.get("error_count") or 0),
+        "not_online": [
+            f"{short_vdev(v.get('path') or k)} {v.get('state')}"
+            f" (r/w/c {v.get('read_errors', 0)}/{v.get('write_errors', 0)}/{v.get('checksum_errors', 0)})"
+            for k, v in leaves if v.get("state") != "ONLINE"],
+        "status": " ".join((st.get("status") or "").split()) or None,
+        "action": " ".join((st.get("action") or "").split()) or None,
+        "time": now_iso(),
+    }
+    if ls:
+        props = ls.get("properties", {})
+        s["capacity"] = props.get("capacity", {}).get("value")
+        s["fragmentation"] = props.get("fragmentation", {}).get("value")
+        free = props.get("free", {}).get("value")
+        if free is not None:
+            s["free_tb"] = round(int(free) / 1e12, 2)
+    s.update(scan_summary(st.get("scan_stats")))
+    return {k: v for k, v in s.items() if v is not None}
+
+
+ATTR_TMPL = ("{{ {'not_online': value_json.not_online | default([]), "
+             "'status': value_json.status | default(none), "
+             "'action': value_json.action | default(none)} | tojson }}")
+SCAN_ATTR_TMPL = ("{{ {'progress_percent': value_json.scan_progress | default(none), "
+                  "'errors': value_json.scan_errors | default(none), "
+                  "'repaired_bytes': value_json.scan_repaired | default(none), "
+                  "'duration': value_json.scan_duration | default(none)} | tojson }}")
+
+# (key, component, name, extra). Every value_template defaults to none, so a
+# MISSING pool renders unknown instead of a template error.
+ENTITIES = [
+    ("problem", "binary_sensor", "Problem",
+     {"device_class": "problem", "value_template": "{{ 'ON' if value_json.problem else 'OFF' }}",
+      "json_attributes_template": ATTR_TMPL}),
+    ("health", "sensor", "Health", {"icon": "mdi:database-check-outline"}),
+    ("read_errors", "sensor", "Read errors", {"state_class": "measurement"}),
+    ("write_errors", "sensor", "Write errors", {"state_class": "measurement"}),
+    ("checksum_errors", "sensor", "Checksum errors", {"state_class": "measurement"}),
+    ("data_errors", "sensor", "Data errors", {"state_class": "measurement"}),
+    ("capacity", "sensor", "Capacity",
+     {"unit_of_measurement": "%", "state_class": "measurement", "icon": "mdi:database"}),
+    ("fragmentation", "sensor", "Fragmentation",
+     {"unit_of_measurement": "%", "state_class": "measurement", "entity_category": "diagnostic"}),
+    ("free_tb", "sensor", "Free",
+     {"unit_of_measurement": "TB", "device_class": "data_size", "state_class": "measurement"}),
+    ("scan", "sensor", "Last scan",
+     {"icon": "mdi:magnify-scan", "json_attributes_template": SCAN_ATTR_TMPL}),
+    ("scan_end", "sensor", "Last scan finished", {"device_class": "timestamp"}),
+    ("scan_errors", "sensor", "Last scan errors", {"state_class": "measurement"}),
+]
+
+
+def host_device(host):
+    dev = {"identifiers": [f"{host}_host"], "name": host}
+    for k, f in (("manufacturer", "sys_vendor"), ("model", "product_name")):
+        try:
+            v = open(f"/sys/class/dmi/id/{f}").read().strip()
+            if v:
+                dev[k] = v
+        except OSError:
+            pass
+    return dev
+
+
+def publish_state(pub, host, expire_after, pools):
+    node = f"{host}_zfs"
+    base = f"estate/zfs/{host}"
+    status = zpool_json("status", "--json-flat-vdevs")
+    listing = zpool_json("list", "-o", "name,size,allocated,free,capacity,fragmentation,health")
+    missing = []
+    for name, desc in pools.items():
+        s = pool_state(name, status.get(name), listing.get(name))
+        if s["health"] == "MISSING":
+            missing.append(name)
+        s["pool"], s["host"] = name, host
+        state_topic = f"{base}/{name}/state"
+        device = {
+            "identifiers": [f"zfs_{host}_{name}"],
+            "name": f"{name} pool",
+            "manufacturer": "OpenZFS",
+            "model": desc,
+            "via_device": f"{host}_host",
+        }
+        for key, component, ename, extra in ENTITIES:
+            cfg = {
+                "name": ename,
+                "unique_id": f"{node}_{name}_{key}",
+                "state_topic": state_topic,
+                "value_template": "{{ value_json.%s | default(none) }}" % key,
+                "expire_after": expire_after,
+                "device": device,
+                "origin": {"name": "zfs-to-mqtt"},
+            }
+            cfg.update(extra)
+            if "json_attributes_template" in cfg:
+                cfg["json_attributes_topic"] = state_topic
+            pub.publish(f"{DISCOVERY_PREFIX}/{component}/{node}/{name}_{key}/config", cfg, retain=True)
+        pub.publish(state_topic, s, retain=True)
+
+    hb_topic = f"{base}/publisher"
+    hdev = host_device(host)
+    pub.publish(f"{DISCOVERY_PREFIX}/sensor/{node}/publisher_last_run/config", {
+        "name": "ZFS publisher last run",
+        "unique_id": f"{node}_publisher_last_run",
+        "state_topic": hb_topic,
+        "value_template": "{{ value_json.time }}",
+        "device_class": "timestamp",
+        "json_attributes_topic": hb_topic,
+        "json_attributes_template": "{{ {'pools': value_json.pools, 'missing': value_json.missing} | tojson }}",
+        "device": hdev,
+        "origin": {"name": "zfs-to-mqtt"},
+    }, retain=True)
+    pub.publish(hb_topic, {"time": now_iso(), "pools": list(pools), "missing": missing}, retain=True)
+    return missing
+
+
+# --------------------------------------------------------------------------- events
+
+def event_payload(host):
+    e = os.environ
+    sub = e.get("ZEVENT_SUBCLASS", "")
+    pool = e.get("ZEVENT_POOL", "?")
+    vdev = short_vdev(e.get("ZEVENT_VDEV_PATH", "")) or None
+    vstate = e.get("ZEVENT_VDEV_STATE_STR")
+    p = {
+        "host": host,
+        "time": now_iso(),
+        "pool": pool,
+        "class": e.get("ZEVENT_CLASS"),
+        "subclass": sub,
+        "eid": e.get("ZEVENT_EID"),
+        "pool_state": e.get("ZEVENT_POOL_STATE_STR"),
+        "vdev": vdev,
+        "vdev_state": vstate,
+    }
+    # ZEVENT_POOL_STATE_STR is the import state (ACTIVE, EXPORTED...), not health.
+    # Look up the health; keep the import state only if the lookup fails.
+    try:
+        p["pool_state"] = zpool_json("status", pool).get(pool, {}).get("state") or p["pool_state"]
+    except Exception:
+        pass
+    on = f" on {vdev}" if vdev else ""
+    if sub in ("scrub_finish", "resilver_finish", "resilver_start", "scrub_start"):
+        try:
+            st = zpool_json("status", pool).get(pool, {})
+            sc = scan_summary(st.get("scan_stats"))
+            p["pool_state"] = st.get("state", p["pool_state"])
+            p.update({k: v for k, v in sc.items() if k.startswith("scan_")})
+        except Exception as ex:  # still publish the bare event
+            sc = {}
+            p["scan_lookup_error"] = str(ex)
+        func = sub.split("_")[0]
+        what = f"{func} {'finished' if sub.endswith('finish') else 'started'}"
+        if sub.endswith("finish") and sc:
+            p["message"] = (f"{pool}: {what} in {sc.get('scan_duration', '?')}, "
+                            f"{sc.get('scan_errors', '?')} errors, repaired {human_bytes(sc.get('scan_repaired', 0))}. "
+                            f"Pool is {p['pool_state']}.")
+        else:
+            p["message"] = f"{pool}: {what}. Pool is {p.get('pool_state') or '?'}."
+    elif sub == "statechange":
+        p["message"] = f"{pool}: {vdev or 'a device'} is now {vstate}. Pool is {p.get('pool_state') or '?'}."
+    elif sub in ("checksum", "io", "data"):
+        counts = "/".join(e.get(f"ZEVENT_VDEV_{k}_ERRORS", "?") for k in ("READ", "WRITE", "CKSUM"))
+        p["message"] = (f"{pool}: {sub} error{on}"
+                        + (f" (r/w/c now {counts})" if vdev else "")
+                        + ". At most one of these per device per hour is sent.")
+    else:
+        p["message"] = f"{pool}: ZFS {sub}{on}. Pool is {p.get('pool_state') or '?'}."
+    return {k: v for k, v in p.items() if v not in (None, "")}
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--event", action="store_true", help="publish a ZED event from ZEVENT_* env")
+    ap.add_argument("--dry-run", action="store_true", help="print instead of publishing")
+    ap.add_argument("--config", default=CONF)
+    a = ap.parse_args()
+    mqtt_cfg, host, expire_after, pools = load_config(a.config)
+
+    if a.event:
+        payload = event_payload(host)
+        last_err = None
+        for delay in (0, 5, 15):
+            time.sleep(delay)
+            try:
+                pub = Publisher(mqtt_cfg, f"{host}-zfs-event-{os.getpid()}", a.dry_run)
+                pub.publish(f"estate/zfs/{host}/event", payload)
+                failures = pub.close()
+                if not failures:
+                    log(f"event published: {payload.get('message')}")
+                    return 0
+                last_err = "; ".join(failures)
+            except (OSError, ConnectionError) as ex:
+                last_err = str(ex)
+        log(f"event NOT published ({last_err}): {payload.get('message')}", syslog.LOG_ERR)
+        return 1
+
+    try:
+        pub = Publisher(mqtt_cfg, f"{host}-zfs-state", a.dry_run)
+        missing = publish_state(pub, host, expire_after, pools)
+    except (OSError, ConnectionError, RuntimeError, ValueError) as ex:
+        log(f"state run failed: {ex}", syslog.LOG_ERR)
+        return 1
+    failures = pub.close()
+    for f in failures:
+        log(f"publish failed: {f}", syslog.LOG_ERR)
+    msg = (f"published {len(pools)} pools, {pub.count} messages"
+           + (f", MISSING: {', '.join(missing)}" if missing else ""))
+    log(msg, syslog.LOG_ERR if failures else syslog.LOG_INFO)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

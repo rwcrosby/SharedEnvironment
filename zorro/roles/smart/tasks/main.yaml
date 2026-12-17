@@ -1,0 +1,18 @@
+---
+# smartd: one line per disk, by-id paths only, never /dev/sdX. The disk list comes from
+# host_vars (smart_disks), the same list that feeds smart-to-mqtt.conf in the monitoring
+# role, so a disk swap is one edit.
+
+- name: smartmontools package
+  ansible.builtin.apt: { name: smartmontools, state: present }
+
+- name: smartd.conf
+  ansible.builtin.template: { src: smartd.conf.j2, dest: /etc/smartd.conf, owner: root, group: root, mode: "0644" }
+  notify: restart smartmontools
+
+- name: /etc/default/smartmontools
+  ansible.builtin.copy: { src: smartmontools.default, dest: /etc/default/smartmontools, owner: root, group: root, mode: "0644" }
+  notify: restart smartmontools
+
+- name: smartmontools enabled and running
+  ansible.builtin.systemd: { name: smartmontools, enabled: true, state: started }

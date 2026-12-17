@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish ZFS pool health to MQTT (Home Assistant)
+Documentation=file:/usr/local/sbin/zfs-to-mqtt
+After=network-online.target zfs-import.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zfs-to-mqtt
+Nice=10
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes

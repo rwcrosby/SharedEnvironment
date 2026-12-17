@@ -1,0 +1,20 @@
+# smart-to-mqtt configuration — zorro. Mode 0600 root: contains the MQTT password.
+# See Systems vault: Sysadm/HowTo - System Monitoring, Phase 2.
+
+[mqtt]
+host = muffin.iot.home
+port = 1883
+username = zorro-smart
+password = {{ op_secrets.mqtt_smart }}
+
+[publisher]
+host_id = zorro
+# Seconds without an update before HA marks a disk entity unavailable (4 missed 15-min runs)
+expire_after = 3600
+
+[disks]
+# by-id path = role label (becomes the HA device name, with the serial).
+# A disk swap is an edit here, plus the matching line in /etc/smartd.conf.
+{% for d in smart_disks %}
+{{ d.by_id }} = {{ d.label }}
+{% endfor %}

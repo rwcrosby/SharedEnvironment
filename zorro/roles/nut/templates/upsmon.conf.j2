@@ -1,0 +1,27 @@
+# See HowTo - UPS Orderly Shutdown. Standalone: NUT runs on zorro only.
+# No upsmon clients in any Incus guest - they are guests of this host and
+# go down with it regardless.
+MONITOR zorro-ups@localhost 1 upsmon-local {{ op_secrets.nut_upsmon_local }} primary
+
+MINSUPPLIES 1
+SHUTDOWNCMD "/sbin/shutdown -h +0"
+POWERDOWNFLAG /etc/killpower
+
+# Tripp Lite USB links are known to flap. POLLFREQ 1 is reported to make
+# this worse; 5 with DEADTIME 15 is the recommended pairing.
+POLLFREQ 5
+POLLFREQALERT 5
+DEADTIME 15
+
+RBWARNTIME 43200
+NOCOMMWARNTIME 300
+FINALDELAY 5
+
+# Time-based trigger via upssched - see upssched.conf for rationale.
+NOTIFYCMD /usr/sbin/upssched
+NOTIFYFLAG ONBATT   SYSLOG+EXEC
+NOTIFYFLAG ONLINE   SYSLOG+EXEC
+NOTIFYFLAG LOWBATT  SYSLOG+EXEC
+NOTIFYFLAG COMMBAD  SYSLOG
+NOTIFYFLAG COMMOK   SYSLOG
+NOTIFYFLAG SHUTDOWN SYSLOG

@@ -1,0 +1,19 @@
+# zfs-to-mqtt configuration — zorro. Mode 0600 root: contains the MQTT password.
+# See Systems vault: Sysadm/HowTo - System Monitoring, Phase 4.
+
+[mqtt]
+host = muffin.iot.home
+port = 1883
+username = zorro-zfs
+password = {{ op_secrets.mqtt_zfs }}
+
+[publisher]
+host_id = zorro
+# Seconds without an update before HA marks a pool's entities unavailable (6 missed 5-min runs)
+expire_after = 1800
+
+[pools]
+# pool name = description (shown as the HA device model).
+# A pool listed here but not imported is published as MISSING, which alerts.
+zorro = mirror, root pool (encrypted)
+incus1 = mirror, Incus storage

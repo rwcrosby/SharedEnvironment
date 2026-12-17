@@ -1,0 +1,9 @@
+# Local monitor account used by upsmon on this host only.
+[upsmon-local]
+    password = {{ op_secrets.nut_upsmon_local }}
+    upsmon primary
+
+# Home Assistant - read only. No upsmon role and no instcmds grant, so this
+# account can read variables and nothing else. See HowTo - UPS Orderly Shutdown.
+[hass]
+    password = {{ op_secrets.nut_hass }}

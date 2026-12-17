@@ -1,0 +1,46 @@
+---
+# smart-to-mqtt and zfs-to-mqtt: the publishers that put disk and pool health into Home
+# Assistant. This is the ONLY path by which a disk or pool fault reaches a phone.
+# Credentials come from 1Password at run time. They are never in this repo, and the tasks
+# that handle them have no_log and diff off so --diff cannot print them.
+
+- name: Publisher scripts
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - { src: smart-to-mqtt, dest: /usr/local/sbin/smart-to-mqtt }
+    - { src: zfs-to-mqtt,   dest: /usr/local/sbin/zfs-to-mqtt }
+    - { src: 20mqtt,        dest: /etc/smartmontools/run.d/20mqtt }
+
+- name: Publisher units and timers
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [smart-to-mqtt.service, smart-to-mqtt.timer, zfs-to-mqtt.service, zfs-to-mqtt.timer]
+  notify: daemon-reload
+
+- name: Publisher configs (contain the MQTT password)
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - { src: smart-to-mqtt.conf.j2, dest: /etc/smart-to-mqtt.conf }
+    - { src: zfs-to-mqtt.conf.j2,   dest: /etc/zfs-to-mqtt.conf }
+  loop_control:
+    label: "{{ item.dest }}"
+  no_log: true
+  diff: false
+
+- name: Publisher timers enabled and running
+  ansible.builtin.systemd: { name: "{{ item }}", enabled: true, state: started }
+  loop: [smart-to-mqtt.timer, zfs-to-mqtt.timer]

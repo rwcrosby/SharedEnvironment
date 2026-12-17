@@ -1,0 +1,22 @@
+#!/usr/sbin/nft -f
+# Restrict NUT upsd (3493) to Home Assistant on muffin only.
+#
+# WHY A HOST FIREWALL: muffin (192.168.17.4) and zorro br3 (192.168.17.3)
+# are on the SAME subnet, so this traffic is switched and never reaches the
+# UniFi gateway. No gateway rule can filter it. See HowTo - UPS Orderly Shutdown.
+#
+# Deliberately a dedicated table with policy accept: it governs ONLY tcp/3493
+# and cannot affect ssh, Incus bridges or anything else on this host.
+# Do NOT enable the stock nftables.service - /etc/nftables.conf begins with
+# "flush ruleset", which would wipe any rules Incus adds later.
+
+destroy table inet nut_filter
+
+table inet nut_filter {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        tcp dport 3493 iif "lo" accept
+        tcp dport 3493 ip saddr 192.168.17.4 accept
+        tcp dport 3493 drop
+    }
+}

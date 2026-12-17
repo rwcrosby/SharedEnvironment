@@ -1,0 +1,18 @@
+---
+# These run only when something changed. Each briefly interrupts UPS monitoring, which is
+# why the nut role is rated medium risk. None of them touches the UPS shutdown path itself.
+- name: daemon-reload
+  ansible.builtin.systemd: { daemon_reload: true }
+
+- name: restart nut-firewall
+  ansible.builtin.systemd: { name: nut-firewall, state: restarted }
+
+- name: restart nut-server
+  ansible.builtin.systemd: { name: nut-server, state: restarted }
+
+- name: restart nut-monitor
+  ansible.builtin.systemd: { name: nut-monitor, state: restarted }
+
+- name: retrigger UPS udev
+  ansible.builtin.command: udevadm trigger --subsystem-match=usb --attr-match=idVendor=09ae --action=add
+  changed_when: true

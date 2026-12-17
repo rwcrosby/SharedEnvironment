@@ -1,0 +1,39 @@
+---
+# Identity, access and the handful of packages every other role assumes.
+
+- name: Base packages (present, never latest)
+  ansible.builtin.apt:
+    name: "{{ base_packages }}"
+    state: present
+
+- name: Hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+
+- name: /etc/hosts
+  ansible.builtin.copy: { src: hosts, dest: /etc/hosts, owner: root, group: root, mode: "0644" }
+
+- name: Time zone
+  community.general.timezone:
+    name: "{{ timezone }}"
+
+- name: rcrosby exists, with the groups this plan relies on
+  # No password is set or touched here: ssh keys plus passwordless sudo are the access path.
+  ansible.builtin.user:
+    name: rcrosby
+    shell: "{{ rcrosby_shell }}"
+    groups: "{{ rcrosby_groups }}"
+    append: true
+
+- name: Passwordless sudo for rcrosby (the line lives in /etc/sudoers itself, not a drop-in)
+  ansible.builtin.lineinfile:
+    path: /etc/sudoers
+    line: "rcrosby ALL=(ALL) NOPASSWD: ALL"
+    validate: "visudo -cf %s"
+
+- name: rcrosby's authorized ssh key, copied from the controller (additive only, exclusive is false, so this cannot lock anyone out)
+  ansible.posix.authorized_key:
+    user: rcrosby
+    key: "{{ lookup('ansible.builtin.file', rcrosby_authorized_key_file) }}"
+    state: present
+    exclusive: false

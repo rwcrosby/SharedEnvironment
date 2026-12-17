@@ -1,0 +1,379 @@
+#!/usr/bin/python3
+"""smart-to-mqtt — publish disk SMART data to MQTT for Home Assistant.
+
+Two modes:
+  (default)   State: read every disk listed in the config with smartctl, publish
+              one retained JSON state document per disk, the HA discovery
+              documents for it, and a heartbeat. Run by smart-to-mqtt.timer.
+  --event     Event: publish one smartd warning (from SMARTD_* environment
+              variables) to estate/smart/<host>/event. Run by
+              /etc/smartmontools/run.d/20mqtt via smartd-runner.
+  --dry-run   Print what would be published; connect to nothing.
+
+Topics are keyed by drive serial, never by /dev/sdX or role name.
+Config: /etc/smart-to-mqtt.conf (0600 root). See Systems vault:
+Sysadm/HowTo - System Monitoring, Phase 2.
+"""
+
+import argparse
+import configparser
+import datetime
+import json
+import os
+import socket
+import subprocess
+import sys
+import syslog
+import time
+
+CONF = "/etc/smart-to-mqtt.conf"
+DISCOVERY_PREFIX = "homeassistant"
+
+syslog.openlog("smart-to-mqtt", syslog.LOG_PID, syslog.LOG_DAEMON)
+
+
+def log(msg, prio=syslog.LOG_INFO):
+    syslog.syslog(prio, msg)
+    if sys.stderr.isatty():  # under systemd the journal already has the syslog copy
+        print(msg, file=sys.stderr)
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def dumps(obj):
+    # Deterministic, so unchanged discovery documents are byte-identical.
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True)
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config(path):
+    cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+    cp.optionxform = str  # by-id paths are case-sensitive
+    with open(path) as f:
+        cp.read_file(f)
+    mqtt_cfg = dict(cp["mqtt"])
+    pub = dict(cp["publisher"]) if cp.has_section("publisher") else {}
+    disks = dict(cp["disks"])  # by-id path -> role label
+    host = pub.get("host_id", socket.gethostname().split(".")[0])
+    return mqtt_cfg, host, int(pub.get("expire_after", 3600)), disks
+
+
+# --------------------------------------------------------------------------- MQTT
+
+class Publisher:
+    """QoS 1 over MQTT v5, so a broker ACL denial comes back as a PUBACK
+    reason code (0x87 Not authorized) instead of being silently dropped."""
+
+    def __init__(self, cfg, client_id, dry_run=False):
+        self.dry_run = dry_run
+        self.sent = {}      # mid -> topic
+        self.results = {}   # mid -> reason code (written by the network thread)
+        self.count = 0
+        if dry_run:
+            return
+        import paho.mqtt.client as mqtt
+        self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id,
+                             protocol=mqtt.MQTTv5)
+        self.c.username_pw_set(cfg["username"], cfg["password"])
+        self.conn_rc = None
+        self.c.on_connect = lambda c, u, f, rc, p: setattr(self, "conn_rc", rc)
+        self.c.on_publish = lambda c, u, mid, rc, p: self.results.__setitem__(mid, rc)
+        self.c.connect(cfg["host"], int(cfg.get("port", 1883)), keepalive=30)
+        self.c.loop_start()
+        deadline = time.monotonic() + 15
+        while self.conn_rc is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self.conn_rc is None or self.conn_rc.is_failure:
+            self.c.loop_stop()
+            raise ConnectionError(f"MQTT connect to {cfg['host']} failed: {self.conn_rc}")
+
+    def publish(self, topic, payload, retain=False):
+        data = payload if isinstance(payload, (str, bytes)) else dumps(payload)
+        self.count += 1
+        if self.dry_run:
+            print(f"{'R' if retain else '-'} {topic} {data if isinstance(data, str) else data.decode()}")
+            return
+        info = self.c.publish(topic, data, qos=1, retain=retain)
+        self.sent[info.mid] = topic
+
+    def close(self, timeout=30):
+        """Wait for every PUBACK; return a list of failures."""
+        if self.dry_run:
+            return []
+        deadline = time.monotonic() + timeout
+        while len(self.results) < len(self.sent) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        failures = []
+        for mid, topic in self.sent.items():
+            rc = self.results.get(mid)
+            if rc is None:
+                failures.append(f"{topic}: no PUBACK")
+            elif rc.is_failure:
+                failures.append(f"{topic}: {rc}")
+        self.c.disconnect()
+        self.c.loop_stop()
+        return failures
+
+
+# --------------------------------------------------------------------------- SMART
+
+def run_smartctl(path):
+    """Return (json, None), (None, 'standby') or (None, error)."""
+    cmd = ["smartctl", "-j", "-a", "-l", "devstat", "-n", "standby,3", "-d", "sat", path]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"smartctl failed: {e}"
+    if p.returncode == 3:
+        return None, "standby"
+    # Exit status is a bitmask. Only bits 0-1 mean the read itself failed;
+    # bits 2-7 report disk conditions (e.g. 32 = attribute failed in the past,
+    # 64 = error log has entries) and the JSON is complete.
+    if p.returncode & 0b11:
+        return None, f"smartctl exit {p.returncode}"
+    try:
+        return json.loads(p.stdout), None
+    except ValueError as e:
+        return None, f"smartctl JSON unparseable: {e}"
+
+
+def manufacturer(model):
+    m = model.upper()
+    if m.startswith("ST"):
+        return "Seagate"
+    if m.startswith("WD"):
+        return "Western Digital"
+    if m.startswith("SAMSUNG"):
+        return "Samsung"
+    return model.split()[0]
+
+
+def reduce(j, rc_bits):
+    attrs = {a["id"]: a for a in j.get("ata_smart_attributes", {}).get("table", [])}
+
+    def raw(i):
+        return attrs[i]["raw"]["value"] if i in attrs else None
+
+    st_table = j.get("ata_smart_self_test_log", {}).get("standard", {}).get("table", [])
+    last = st_table[0] if st_table else None
+
+    endurance = None
+    for page in j.get("ata_device_statistics", {}).get("pages", []):
+        for e in page.get("table", []):
+            if "Percentage Used Endurance Indicator" in e.get("name", "") \
+                    and e.get("flags", {}).get("valid", True):
+                endurance = e.get("value")
+
+    s = {
+        "serial": j.get("serial_number"),
+        "model": " ".join(j.get("model_name", "").split()),
+        "firmware": j.get("firmware_version"),
+        "passed": j.get("smart_status", {}).get("passed"),
+        "realloc": raw(5),
+        "pending": raw(197),
+        "offline_unc": raw(198),
+        "crc": raw(199),
+        "temp": j.get("temperature", {}).get("current"),
+        "poh": j.get("power_on_time", {}).get("hours"),
+        "ata_errors": j.get("ata_smart_error_log", {}).get("summary", {}).get("count"),
+        "endurance_used": endurance,
+        "self_test": f"{last['type']['string']}: {last['status']['string']}" if last else "none logged",
+        "self_test_failed": bool(last) and last["status"].get("passed") is False,
+        "self_test_hours": last.get("lifetime_hours") if last else None,
+        "self_test_remaining": j.get("ata_smart_data", {}).get("self_test", {})
+                                .get("status", {}).get("remaining_percent"),
+        "smartctl_status": rc_bits,
+        "time": now_iso(),
+    }
+    return {k: v for k, v in s.items() if v is not None}
+
+
+# (key, component, name, extra discovery fields). An entity is only created
+# when its key is present in the disk's state (e.g. no 197/198 on the SSDs).
+ENTITIES = [
+    ("passed", "binary_sensor", "SMART health problem",
+     {"device_class": "problem", "value_template": "{{ 'OFF' if value_json.passed else 'ON' }}"}),
+    ("realloc", "sensor", "Reallocated sectors", {"state_class": "measurement"}),
+    ("pending", "sensor", "Pending sectors", {"state_class": "measurement"}),
+    ("offline_unc", "sensor", "Offline uncorrectable", {"state_class": "measurement"}),
+    ("crc", "sensor", "UDMA CRC errors", {"state_class": "measurement"}),
+    ("ata_errors", "sensor", "ATA error count", {"state_class": "measurement"}),
+    ("temp", "sensor", "Temperature",
+     {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}),
+    ("poh", "sensor", "Power-on hours",
+     {"unit_of_measurement": "h", "state_class": "total_increasing", "icon": "mdi:timer-outline"}),
+    ("endurance_used", "sensor", "Endurance used",
+     {"unit_of_measurement": "%", "state_class": "measurement", "icon": "mdi:gauge"}),
+    ("self_test", "sensor", "Last self-test",
+     {"icon": "mdi:clipboard-check-outline",
+      "json_attributes_template":
+          "{{ {'lifetime_hours': value_json.self_test_hours | default(none), "
+          "'remaining_percent': value_json.self_test_remaining | default(none)} | tojson }}"}),
+    ("self_test_failed", "binary_sensor", "Last self-test failed",
+     {"device_class": "problem",
+      "value_template": "{{ 'ON' if value_json.self_test_failed else 'OFF' }}"}),
+]
+
+
+def host_device(host):
+    dev = {"identifiers": [f"{host}_host"], "name": host}
+    for k, f in (("manufacturer", "sys_vendor"), ("model", "product_name")):
+        try:
+            v = open(f"/sys/class/dmi/id/{f}").read().strip()
+            if v:
+                dev[k] = v
+        except OSError:
+            pass
+    return dev
+
+
+def publish_state(pub, host, expire_after, disks):
+    node = f"{host}_smart"
+    base = f"estate/smart/{host}"
+    published, skipped, errors = [], {}, {}
+
+    for path, role in disks.items():
+        j, err = run_smartctl(path)
+        if err:
+            (skipped if err == "standby" else errors)[path.rsplit("/", 1)[-1]] = err
+            if err != "standby":
+                log(f"{path}: {err}", syslog.LOG_ERR)
+            continue
+        s = reduce(j, j.get("smartctl", {}).get("exit_status", 0))
+        serial = s.get("serial")
+        if not serial:
+            errors[path.rsplit("/", 1)[-1]] = "no serial in smartctl output"
+            continue
+        s["role"] = role
+        s["device"] = path
+        state_topic = f"{base}/{serial}/state"
+        device = {
+            "identifiers": [f"smart_{serial}"],
+            "name": f"{role} {serial}",
+            "manufacturer": manufacturer(s.get("model", "")),
+            "model": s.get("model"),
+            "serial_number": serial,
+            "sw_version": s.get("firmware"),
+            "via_device": f"{host}_host",
+        }
+        for key, component, name, extra in ENTITIES:
+            if key not in s:
+                continue
+            cfg = {
+                "name": name,
+                "unique_id": f"{node}_{serial}_{key}",
+                "state_topic": state_topic,
+                "value_template": "{{ value_json.%s }}" % key,
+                "expire_after": expire_after,
+                "device": device,
+                "origin": {"name": "smart-to-mqtt"},
+            }
+            cfg.update(extra)
+            if "json_attributes_template" in cfg:
+                cfg["json_attributes_topic"] = state_topic
+            pub.publish(f"{DISCOVERY_PREFIX}/{component}/{node}/{serial}_{key}/config", cfg, retain=True)
+        pub.publish(state_topic, s, retain=True)
+        published.append(serial)
+
+    # Heartbeat, on a host device that the disk devices hang off (via_device).
+    hb_topic = f"{base}/publisher"
+    hdev = host_device(host)
+    pub.publish(f"{DISCOVERY_PREFIX}/sensor/{node}/publisher_last_run/config", {
+        "name": "SMART publisher last run",
+        "unique_id": f"{node}_publisher_last_run",
+        "state_topic": hb_topic,
+        "value_template": "{{ value_json.time }}",
+        "device_class": "timestamp",
+        "device": hdev,
+        "origin": {"name": "smart-to-mqtt"},
+    }, retain=True)
+    pub.publish(f"{DISCOVERY_PREFIX}/sensor/{node}/publisher_disks/config", {
+        "name": "SMART disks published",
+        "unique_id": f"{node}_publisher_disks",
+        "state_topic": hb_topic,
+        "value_template": "{{ value_json.disks }}",
+        "state_class": "measurement",
+        "json_attributes_topic": hb_topic,
+        "json_attributes_template":
+            "{{ {'expected': value_json.expected, 'standby': value_json.standby, "
+            "'errors': value_json.errors} | tojson }}",
+        "device": hdev,
+        "origin": {"name": "smart-to-mqtt"},
+    }, retain=True)
+    pub.publish(hb_topic, {
+        "time": now_iso(),
+        "disks": len(published),
+        "expected": len(disks),
+        "standby": skipped,
+        "errors": errors,
+    }, retain=True)
+    return published, skipped, errors
+
+
+def publish_event(pub, host, disks):
+    e = os.environ
+    device = e.get("SMARTD_DEVICESTRING", e.get("SMARTD_DEVICE", "")).split(" ")[0]
+    serial = device.rsplit("_", 1)[-1] if "/by-id/" in device else None
+    payload = {
+        "host": host,
+        "time": now_iso(),
+        "device": device,
+        "serial": serial,
+        "role": disks.get(device),
+        "type": e.get("SMARTD_FAILTYPE"),
+        "message": e.get("SMARTD_MESSAGE"),
+        "first": e.get("SMARTD_TFIRST"),
+        "info": e.get("SMARTD_DEVICEINFO"),
+        "prevcnt": e.get("SMARTD_PREVCNT"),
+        "nextdays": e.get("SMARTD_NEXTDAYS"),
+    }
+    pub.publish(f"estate/smart/{host}/event", {k: v for k, v in payload.items() if v is not None})
+    return payload
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--event", action="store_true", help="publish a smartd event from SMARTD_* env")
+    ap.add_argument("--dry-run", action="store_true", help="print instead of publishing")
+    ap.add_argument("--config", default=CONF)
+    a = ap.parse_args()
+
+    mqtt_cfg, host, expire_after, disks = load_config(a.config)
+
+    if a.event:
+        last_err = None
+        for delay in (0, 5, 15):  # a smartd warning is worth a short retry
+            time.sleep(delay)
+            try:
+                pub = Publisher(mqtt_cfg, f"{host}-smart-event-{os.getpid()}", a.dry_run)
+                payload = publish_event(pub, host, disks)
+                failures = pub.close()
+                if not failures:
+                    log(f"event published: {payload.get('device')} {payload.get('type')}")
+                    return 0
+                last_err = "; ".join(failures)
+            except (OSError, ConnectionError) as ex:
+                last_err = str(ex)
+        log(f"event NOT published ({last_err}): {os.environ.get('SMARTD_DEVICESTRING')} "
+            f"{os.environ.get('SMARTD_FAILTYPE')} {os.environ.get('SMARTD_MESSAGE')}", syslog.LOG_ERR)
+        return 1
+
+    pub = Publisher(mqtt_cfg, f"{host}-smart-state", a.dry_run)
+    published, skipped, errors = publish_state(pub, host, expire_after, disks)
+    failures = pub.close()
+    for f in failures:
+        log(f"publish failed: {f}", syslog.LOG_ERR)
+    msg = (f"published {len(published)}/{len(disks)} disks, {pub.count} messages"
+           + (f", standby: {', '.join(skipped)}" if skipped else "")
+           + (f", errors: {errors}" if errors else ""))
+    log(msg, syslog.LOG_ERR if (errors or failures) else syslog.LOG_INFO)
+    return 1 if (errors or failures) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

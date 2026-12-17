@@ -1,0 +1,6 @@
+#!/bin/sh
+# smartd-runner hook: forward this smartd warning to MQTT (Home Assistant).
+# Must have no dot in its name: smartd-runner uses run-parts --lsbsysinit.
+# Never fail the runner; smart-to-mqtt logs to syslog itself on failure.
+/usr/local/sbin/smart-to-mqtt --event >/dev/null 2>&1 || true
+exit 0

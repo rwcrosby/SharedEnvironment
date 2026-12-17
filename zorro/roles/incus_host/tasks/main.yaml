@@ -1,0 +1,28 @@
+---
+# Incus host glue. The zfs-key.conf drop-in is the fix for the 2026-09-18 outage:
+# without it incus starts before the incus1 key loads and every instance fails.
+# This role NEVER restarts incus. A daemon-reload is enough; the drop-ins take effect
+# at the next incus start, which happens at an attended reboot.
+
+- name: incus package
+  ansible.builtin.apt: { name: incus, state: present }
+
+- name: incus.service.d directory
+  ansible.builtin.file: { path: /etc/systemd/system/incus.service.d, state: directory, owner: root, group: root, mode: "0755" }
+
+- name: incus.service drop-ins
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/incus.service.d/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [zfs-key.conf, stop-timeout.conf]
+  notify: daemon-reload
+
+- name: The Incus storage pool exists (read-only check)
+  ansible.builtin.command: incus storage list -f csv
+  register: incus_pools
+  changed_when: false
+  check_mode: false
+  failed_when: incus_storage_pool ~ ',zfs,' not in incus_pools.stdout

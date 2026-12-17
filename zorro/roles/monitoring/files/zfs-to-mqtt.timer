@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish ZFS pool health to MQTT every 5 minutes
+
+[Timer]
+OnCalendar=*:00/5
+RandomizedDelaySec=20
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
