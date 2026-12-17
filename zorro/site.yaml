@@ -10,7 +10,8 @@
 #   - no reboots, and no handler restarts networking or Incus
 #   - state: present, never latest
 #   - never /dev/sdX; never enable nftables.service
-# Phase 5 roles (zfs, unlock, network) are NOT here yet.
+# Phase 5: zfs and unlock are here, CHECK MODE ONLY until each reports changed=0 and the
+# iDRAC console is open. The network role waits for the VLAN-aware bridge plan.
 
 - name: zorro
   hosts: metal
@@ -79,6 +80,7 @@
       tags: [always]
 
   roles:
+    - { role: boot_handlers }   # handlers only (rebuild initramfs, update-grub, assertions)
     - { role: apt,        tags: [apt] }
     - { role: base,       tags: [base] }
     - { role: sanoid,     tags: [sanoid] }
@@ -86,3 +88,5 @@
     - { role: incus_host, tags: [incus_host] }
     - { role: monitoring, tags: [monitoring] }
     - { role: nut,        tags: [nut] }
+    - { role: zfs,        tags: [zfs] }
+    - { role: unlock,     tags: [unlock] }

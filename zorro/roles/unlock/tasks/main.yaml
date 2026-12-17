@@ -1,0 +1,50 @@
+---
+# Remote unlock (dropbear in the initramfs, ssh on port 222). HIGH RISK: a wrong
+# cmdline or a broken initramfs means no remote unlock, and zorro waits at the console.
+# --check --diff first. No reboot, and the host keys are never touched.
+
+- name: dropbear-initramfs package
+  ansible.builtin.apt: { name: dropbear-initramfs, state: present }
+
+- name: dropbear options
+  ansible.builtin.copy:
+    src: dropbear.conf
+    dest: /etc/dropbear/initramfs/dropbear.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: rebuild initramfs
+
+- name: The key that may unlock the pool (the unlock key is effectively a POOL KEY, see the Remote Unlock note)
+  ansible.builtin.copy:
+    src: authorized_keys
+    dest: /etc/dropbear/initramfs/authorized_keys
+    owner: root
+    group: root
+    mode: "0600"
+  notify: rebuild initramfs
+
+- name: The initramfs host keys exist (never generated or replaced here; verify.yaml checks their fingerprints)
+  ansible.builtin.stat:
+    path: "/etc/dropbear/initramfs/{{ item }}"
+  loop: "{{ dropbear_host_keys.keys() | list }}"
+  register: dropbear_hostkey_stat
+
+- name: Stop if a host key is missing, because a rebuild would generate a NEW one and every client would see a changed host key
+  ansible.builtin.assert:
+    that: dropbear_hostkey_stat.results | map(attribute='stat.exists') | min
+    fail_msg: "A dropbear host key is missing. Nothing was changed. Restore it from backup before touching the initramfs."
+    quiet: true
+
+- name: Kernel command line, ONLY the two GRUB_CMDLINE_LINUX lines (the file also has a 5 s timeout, GRUB_TERMINAL=console, ...)
+  ansible.builtin.lineinfile:
+    path: /etc/default/grub
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    backup: false
+  loop:
+    - { regexp: '^GRUB_CMDLINE_LINUX_DEFAULT=', line: 'GRUB_CMDLINE_LINUX_DEFAULT="{{ grub_cmdline_linux_default }}"' }
+    - { regexp: '^GRUB_CMDLINE_LINUX=',         line: 'GRUB_CMDLINE_LINUX="{{ grub_cmdline_linux }}"' }
+  loop_control:
+    label: "{{ item.regexp }}"
+  notify: update-grub

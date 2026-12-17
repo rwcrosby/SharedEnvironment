@@ -1,0 +1,50 @@
+---
+# ZFS boot-time key handling. HIGH RISK: this file is run inside the initramfs, as root,
+# before the pool is unlocked. Every failure in it falls through to the console passphrase
+# prompt by design, but only while the script is intact. --check --diff first, always.
+
+- name: zfs-initramfs package
+  ansible.builtin.apt: { name: zfs-initramfs, state: present }
+
+- name: load-key.d directory
+  ansible.builtin.file: { path: /etc/zfs/initramfs-tools-load-key.d, state: directory, owner: root, group: root, mode: "0755" }
+
+- name: The USB-dongle key loader, mode 0755 because it is sourced by the initramfs zfs script
+  ansible.builtin.template:
+    src: usb-dongle.j2
+    dest: /etc/zfs/initramfs-tools-load-key.d/usb-dongle
+    owner: root
+    group: root
+    mode: "0755"
+  notify: rebuild initramfs
+
+- name: Read the key location of the pools (read-only)
+  ansible.builtin.command: "zfs get -H -o name,value keylocation,encryptionroot {{ zorro_pools | join(' ') }}"
+  register: zfs_keyprops
+  changed_when: false
+  check_mode: false
+
+- name: zorro must ask for its key (prompt), never read a file; incus1 reads the key file
+  ansible.builtin.assert:
+    that:
+      - "'zorro\tprompt' in zfs_keyprops.stdout_lines"
+      - "'incus1\tfile://' ~ incus_key_file in zfs_keyprops.stdout_lines"
+    fail_msg: "keylocation is not what the notes say. Nothing was changed. {{ zfs_keyprops.stdout_lines }}"
+    quiet: true
+
+- name: /tmp is a tmpfs (Debian 13 default, tmp.mount)
+  ansible.builtin.command: findmnt -n -o FSTYPE /tmp
+  register: tmp_fstype
+  changed_when: false
+  check_mode: false
+  failed_when: tmp_fstype.stdout | trim != 'tmpfs'
+
+- name: The incus1 pool key file is readable by root only (it was 0644, which let any local user read the key)
+  # `file` with mode/owner only. NEVER `copy` with content: that would write the key into the repo.
+  # Only zfs-load-key@incus1 (root) reads it, and zfs load-key runs as root, so 0600 cannot break the boot.
+  ansible.builtin.file:
+    path: "{{ incus_key_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+    state: file

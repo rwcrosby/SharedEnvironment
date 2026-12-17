@@ -1,0 +1,30 @@
+#!/bin/sh
+# Load the zorro pool key from the USB dongle.
+# Sourced by /usr/share/initramfs-tools/scripts/zfs decrypt_fs() in a subshell.
+# Any failure falls through to the console passphrase prompt.
+#
+# Matches on filesystem UUID, not label: labels are forgeable and this host has
+# been bitten by duplicate labels before (see Server Storage).
+# Installed 2026-09-29.
+
+KEYUUID="{{ dongle_uuid }}"
+MNT="/run/zorrokey"
+
+# USB enumeration is slow; wait up to 10s for the device to appear
+DEV=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	DEV="$(blkid -U "$KEYUUID" 2>/dev/null)" && [ -n "$DEV" ] && break
+	sleep 1
+done
+[ -n "$DEV" ] || exit 1
+
+mkdir -p "$MNT"
+mount -t ext4 -o ro,nodev,nosuid,noexec "$DEV" "$MNT" 2>/dev/null || exit 1
+
+RC=1
+if [ -r "$MNT/zorro.key" ]; then
+	zfs load-key -L "file://$MNT/zorro.key" "$ENCRYPTIONROOT" && RC=0
+fi
+
+umount "$MNT" 2>/dev/null
+exit $RC

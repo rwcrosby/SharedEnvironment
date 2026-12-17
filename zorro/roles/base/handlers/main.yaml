@@ -1,0 +1,5 @@
+---
+# systemd-timesyncd only. Never networking, never Incus. The restart is harmless: it re-reads
+# its config and carries on with the same server, and the clock is already synchronised.
+- name: restart timesyncd
+  ansible.builtin.systemd: { name: systemd-timesyncd, state: restarted }

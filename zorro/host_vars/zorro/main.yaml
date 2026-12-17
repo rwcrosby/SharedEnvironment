@@ -21,6 +21,9 @@ efi_partuuid: 6f037c1b-7436-4d6d-830f-0a1b27532b26    # /boot/efi, same disk
 dongle_uuid: 78fc258d-0de4-47db-b956-52cd306cc19e
 dropbear_options: '-p 222 -s -j -k -I 180'
 grub_ip_cmdline: 'ip=192.168.23.3::192.168.23.1:255.255.255.0:zorro:eno3:off'
+# The two lines the unlock role writes in /etc/default/grub. tpm.tpm2=off was found live on 2026-12-16.
+grub_cmdline_linux_default: 'tpm.tpm2=off'
+grub_cmdline_linux: "root=ZFS=zorro/root {{ grub_ip_cmdline }}"
 # Regexes that must each match something in lsinitramfs output
 initramfs_required:
   - 'scripts/init-premount/dropbear'
@@ -55,6 +58,12 @@ expected_ip_forward: '0'
 expect_vlan_aware_bridge: false
 trunk_vlans: ['3', '4', '5']   # never 23 (mgmt)
 
+# ---- Time -----------------------------------------------------------------
+# The ntp container on the iot VLAN. Written to /etc/systemd/timesyncd.conf.d/10-local.conf,
+# the same name the VLAN-aware bridge plan uses.
+ntp_server: 192.168.17.6
+ntp_fallback: [0.debian.pool.ntp.org, 1.debian.pool.ntp.org]
+
 # ---- Disks (by-id only) ---------------------------------------------------
 # smartd.conf and smart-to-mqtt.conf must each list exactly these.
 smart_disks:
@@ -66,7 +75,7 @@ smart_disks:
   - { group: hdd, by_id: /dev/disk/by-id/ata-WDC_WD80EFBX-68AZZN0_VR08PUNK, label: nashdd4, smartd_opts: '-d sat -W 4,45,50 -s (S/../../1/02|L/../22/./03)' }
 
 # ---- Key file -------------------------------------------------------------
-# Currently 644. WARN, not FAIL, until Phase 6 changes it.
+# Was 644; set to 600 by the zfs role on 2026-12-17. A FAIL in verify.yaml if it drifts back.
 incus_key_file: /etc/zfs/incus-key.txt
 incus_key_file_wanted: '600 root:root'
 

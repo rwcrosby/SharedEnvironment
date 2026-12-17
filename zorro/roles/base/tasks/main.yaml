@@ -37,3 +37,19 @@
     key: "{{ lookup('ansible.builtin.file', rcrosby_authorized_key_file) }}"
     state: present
     exclusive: false
+
+# NTP: an explicit server, instead of relying on the iot.home DHCP option reaching br3
+# (written to /run/systemd/timesyncd.conf.d/01-dhclient.conf by the dhclient hook).
+# 10-local.conf is the file name the VLAN-aware bridge plan uses for the same drop-in, so
+# whichever plan gets there first, the other one finds an identical file and changes nothing.
+- name: timesyncd drop-in directory
+  ansible.builtin.file: { path: /etc/systemd/timesyncd.conf.d, state: directory, owner: root, group: root, mode: "0755" }
+
+- name: Explicit NTP server for timesyncd
+  ansible.builtin.template:
+    src: timesyncd-local.conf.j2
+    dest: /etc/systemd/timesyncd.conf.d/10-local.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart timesyncd

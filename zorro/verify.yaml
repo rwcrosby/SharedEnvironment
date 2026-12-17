@@ -57,7 +57,15 @@
       - { name: mqtt_conf,      cmd: "grep -E '^/dev/' /etc/smart-to-mqtt.conf | awk '{print $1}'" }
       - { name: by_id_present,  cmd: 'ls -1 /dev/disk/by-id/' }
       - { name: timers,         cmd: 'systemctl is-active smart-to-mqtt.timer zfs-to-mqtt.timer' }
+      - { name: ntp_servers,    cmd: "grep -h '^NTP=' /etc/systemd/timesyncd.conf.d/*.conf 2>/dev/null | tail -1 | cut -d= -f2" }
+      - { name: ntp_synced,     cmd: 'timedatectl show -p NTPSynchronized --value' }
       - { name: key_file,       cmd: "stat -c '%a %U:%G' {{ incus_key_file }}" }
+      - name: sct_erc
+        # SCT error recovery control of the NAS (hdd group) disks. 70 = 7.0 s, the drives' own default.
+        cmd: |
+          {% for d in smart_disks if d.group == 'hdd' %}
+          echo "{{ d.label }} $(smartctl -l scterc {{ d.by_id }} | grep -E '^ *(Read|Write):' | tr -s ' ' | tr '\n' ' ')"
+          {% endfor %}
       - { name: authkeys_mode,  cmd: "stat -c '%a' /etc/dropbear/initramfs/authorized_keys" }
       - { name: dropbear_conf,  cmd: "grep '^DROPBEAR_OPTIONS' /etc/dropbear/initramfs/dropbear.conf" }
       - { name: grub_cmdline,   cmd: "grep '^GRUB_CMDLINE_LINUX=' /etc/default/grub" }
@@ -223,9 +231,21 @@
             level: FAIL
             ok: "{{ p.timers.stdout_lines == ['active', 'active'] }}"
             detail: "{{ p.timers.stdout_lines | join(', ') }}"
-          # ---- Known, tolerated -------------------------------------------
-          - name: incus1 key file mode (WARN until Phase 6)
+          - name: NAS disks have SCT ERC at 7.0 s (Read and Write 70)
             level: WARN
+            ok: "{{ p.sct_erc.stdout_lines | length == smart_disks | selectattr('group', 'equalto', 'hdd') | list | length and p.sct_erc.stdout_lines | select('search', 'Read: 70 .*Write: 70') | list | length == p.sct_erc.stdout_lines | length }}"
+            detail: "{{ p.sct_erc.stdout_lines | map('regex_replace', ' ?\\(.*?seconds\\)', '') | join('; ') }}"
+          - name: timesyncd has an explicit NTP= drop-in (not just the DHCP option)
+            level: FAIL
+            ok: "{{ p.ntp_servers.stdout | trim == ntp_server }}"
+            detail: "{{ p.ntp_servers.stdout | trim or 'none' }}, wanted {{ ntp_server }}"
+          - name: System clock is NTP-synchronised
+            level: WARN
+            ok: "{{ p.ntp_synced.stdout | trim == 'yes' }}"
+            detail: "NTPSynchronized={{ p.ntp_synced.stdout | trim }}"
+          # ---- Key file (was tolerated until the 2026-12-17 apply) --------
+          - name: incus1 key file mode
+            level: FAIL
             ok: "{{ p.key_file.stdout | trim == incus_key_file_wanted }}"
             detail: "{{ p.key_file.stdout | trim }}, wanted {{ incus_key_file_wanted }}"
 

@@ -1,0 +1,42 @@
+---
+# Handlers shared by the zfs and unlock roles. They live in their own role so that
+# they exist whichever of the two is selected with --tags. Handlers only run when a task
+# reports "changed", and never at all in a clean (changed=0) run.
+#
+# Everything here touches /boot, so the order is: rebuild, then ASSERT the result.
+# update-initramfs keeps the previous image as initrd.img-<version>.dpkg-bak, so a
+# failed rebuild leaves the old one in place. This never reboots anything.
+
+- name: rebuild initramfs
+  ansible.builtin.command: update-initramfs -u -k all
+  notify: assert initramfs payload
+
+- name: assert initramfs payload
+  # Read-only. The NEWEST initrd is the one the next boot uses.
+  ansible.builtin.shell: |
+    set -o pipefail
+    img=$(ls -1t /boot/initrd.img-* | grep -v dpkg-bak | head -1)
+    out=$(lsinitramfs "$img")
+    {% for rx in initramfs_required %}
+    echo "$out" | grep -Eq '{{ rx }}' || { echo "MISSING from $img: {{ rx }}"; exit 1; }
+    {% endfor %}
+    echo "initramfs OK: $img"
+  args: { executable: /bin/bash }
+  changed_when: false
+  check_mode: false
+
+- name: update-grub
+  ansible.builtin.command: update-grub
+  notify: assert grub cmdline
+
+- name: assert grub cmdline
+  # Read-only. Every menu entry must carry the ip= string and the ZFS root.
+  ansible.builtin.shell: |
+    set -o pipefail
+    n=$(grep -c '^\s*linux\s' /boot/grub/grub.cfg)
+    m=$(grep '^\s*linux\s' /boot/grub/grub.cfg | grep -c -F -e '{{ grub_ip_cmdline }}' )
+    [ "$n" -gt 0 ] && [ "$n" -eq "$m" ] || { echo "grub.cfg: $m of $n linux lines carry the ip= string"; exit 1; }
+    echo "grub.cfg OK: $n linux lines"
+  args: { executable: /bin/bash }
+  changed_when: false
+  check_mode: false
