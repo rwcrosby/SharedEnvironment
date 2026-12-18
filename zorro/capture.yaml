@@ -57,6 +57,7 @@
       # ZFS, sanoid, Incus
       - /etc/default/zfs
       - /etc/zfs/zed.d/zed.rc
+      - /etc/zfs/zed.d/all-mqtt.sh
       - /etc/sanoid/*
       - /etc/cron.d/*
       - /etc/sudoers.d/*

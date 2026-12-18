@@ -100,3 +100,10 @@ rcrosby_groups: [sudo, incus, incus-admin]
 # The only authorized key is the one on the controller (the Mac). No key text is kept in this repo;
 # the base role reads this file at run time. The file must be a PUBLIC key.
 rcrosby_authorized_key_file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/id_ecdsa.pub"
+# Keys that must NOT be in rcrosby's authorized_keys, by fingerprint (a fingerprint is not a key,
+# so nothing here can be used to log in). The base role removes any line matching one of these.
+# Decided by RC 2026-12-18. Deliberately kept, and not managed: the keys used by winston,
+# Cheetah and sam.
+rcrosby_revoked_key_fingerprints:
+  - 'SHA256:LeXyut8r/YXvoO1R46MY/JspFh864AebATHGxjlhE2U'   # rcrosby@trixie-vm, last used 2025-11-02
+  - 'SHA256:RWdOlw4FNWevLOU9LDoIJ3mPttt+ajCvNlKGC8rPskE'   # root@localhost, last used 2026-10-02

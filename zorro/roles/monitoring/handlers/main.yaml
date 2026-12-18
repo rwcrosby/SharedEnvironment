@@ -1,3 +1,7 @@
 ---
 - name: daemon-reload
   ansible.builtin.systemd: { daemon_reload: true }
+
+- name: reload zfs-zed
+  # HUP makes ZED re-read its zedlets. NEVER restart zfs-zed from here.
+  ansible.builtin.command: systemctl kill -s HUP zfs-zed

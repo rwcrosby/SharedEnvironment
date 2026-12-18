@@ -44,3 +44,15 @@
 - name: Publisher timers enabled and running
   ansible.builtin.systemd: { name: "{{ item }}", enabled: true, state: started }
   loop: [smart-to-mqtt.timer, zfs-to-mqtt.timer]
+
+# The ZED hook that forwards pool events (scrub results, FAULTED/DEGRADED, io_failure) to MQTT.
+# ZED ignores a zedlet that is not root-owned or is group/other-writable, so keep 0755 root:root.
+# It was missed by the first capture and added on 2026-12-18.
+- name: ZED hook for pool events
+  ansible.builtin.copy:
+    src: all-mqtt.sh
+    dest: /etc/zfs/zed.d/all-mqtt.sh
+    owner: root
+    group: root
+    mode: "0755"
+  notify: reload zfs-zed
