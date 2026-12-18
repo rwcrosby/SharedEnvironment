@@ -38,6 +38,34 @@
     state: present
     exclusive: false
 
+# Revoked keys. The list is fingerprints in host_vars, so no key text is needed in the repo.
+# The detection is read-only (it runs in --check too); the removal is a real lineinfile, so
+# --check --diff shows exactly which line would go. backup: true leaves a dated copy of the file.
+- name: Which revoked keys are present in rcrosby's authorized_keys (read-only)
+  ansible.builtin.shell: |
+    f=/home/rcrosby/.ssh/authorized_keys
+    [ -f "$f" ] || exit 0
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      fp=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
+      case " {{ rcrosby_revoked_key_fingerprints | join(' ') }} " in
+        *" $fp "*) printf '%s\n' "$line" | awk '{print $2}' ;;
+      esac
+    done < "$f"
+  register: revoked_found
+  changed_when: false
+  check_mode: false
+
+- name: Remove the revoked keys
+  ansible.builtin.lineinfile:
+    path: /home/rcrosby/.ssh/authorized_keys
+    regexp: "{{ item | regex_escape }}"
+    state: absent
+    backup: true
+  loop: "{{ revoked_found.stdout_lines }}"
+  loop_control:
+    label: "revoked key ending {{ item[-12:] }}"
+
 # NTP: an explicit server, instead of relying on the iot.home DHCP option reaching br3
 # (written to /run/systemd/timesyncd.conf.d/01-dhclient.conf by the dhclient hook).
 # 10-local.conf is the file name the VLAN-aware bridge plan uses for the same drop-in, so

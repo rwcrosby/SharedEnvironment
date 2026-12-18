@@ -57,6 +57,13 @@
       - { name: mqtt_conf,      cmd: "grep -E '^/dev/' /etc/smart-to-mqtt.conf | awk '{print $1}'" }
       - { name: by_id_present,  cmd: 'ls -1 /dev/disk/by-id/' }
       - { name: timers,         cmd: 'systemctl is-active smart-to-mqtt.timer zfs-to-mqtt.timer' }
+      - { name: zedlet,         cmd: "stat -c '%a %U:%G' /etc/zfs/zed.d/all-mqtt.sh; systemctl is-active zfs-zed" }
+      - name: revoked_keys
+        cmd: |
+          while IFS= read -r line; do [ -n "$line" ] || continue
+            fp=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
+            case " {{ rcrosby_revoked_key_fingerprints | join(' ') }} " in *" $fp "*) echo "$fp";; esac
+          done < /home/rcrosby/.ssh/authorized_keys
       - { name: ntp_servers,    cmd: "grep -h '^NTP=' /etc/systemd/timesyncd.conf.d/*.conf 2>/dev/null | tail -1 | cut -d= -f2" }
       - { name: ntp_synced,     cmd: 'timedatectl show -p NTPSynchronized --value' }
       - { name: key_file,       cmd: "stat -c '%a %U:%G' {{ incus_key_file }}" }
@@ -227,6 +234,10 @@
             level: FAIL
             ok: "{{ (p.smartd_count.stdout | regex_search('Monitoring (\\d+)', '\\1') | first | default('-1') | int) == smart_disks | length }}"
             detail: "{{ p.smartd_count.stdout | trim or 'no Monitoring line this boot' }}"
+          - name: ZED hook all-mqtt.sh present, 0755 root, and zfs-zed running
+            level: FAIL
+            ok: "{{ p.zedlet.stdout_lines == ['755 root:root', 'active'] }}"
+            detail: "{{ p.zedlet.stdout_lines | join(', ') or 'missing' }}"
           - name: MQTT publisher timers active
             level: FAIL
             ok: "{{ p.timers.stdout_lines == ['active', 'active'] }}"
@@ -235,6 +246,10 @@
             level: WARN
             ok: "{{ p.sct_erc.stdout_lines | length == smart_disks | selectattr('group', 'equalto', 'hdd') | list | length and p.sct_erc.stdout_lines | select('search', 'Read: 70 .*Write: 70') | list | length == p.sct_erc.stdout_lines | length }}"
             detail: "{{ p.sct_erc.stdout_lines | map('regex_replace', ' ?\\(.*?seconds\\)', '') | join('; ') }}"
+          - name: No revoked key is in rcrosby's authorized_keys
+            level: FAIL
+            ok: "{{ p.revoked_keys.stdout_lines | length == 0 }}"
+            detail: "{{ p.revoked_keys.stdout_lines | join(', ') or 'none present' }}"
           - name: timesyncd has an explicit NTP= drop-in (not just the DHCP option)
             level: FAIL
             ok: "{{ p.ntp_servers.stdout | trim == ntp_server }}"
