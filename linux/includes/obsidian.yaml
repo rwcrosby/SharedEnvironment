@@ -1,0 +1,164 @@
+---
+
+# Obsidian from the official Linux release tarball (x86_64), unpacked under
+# ~/.local like Zed. Pinned and checked against the SHA-256 GitHub publishes for
+# the asset (this protects against a corrupted download, not a compromised
+# release). To move to a newer release change obsidian_version and
+# obsidian_sha256 together. Obsidian does not update itself from a tarball.
+#
+# Optional: trust a private CA, for a vault synced through a proxy that uses its
+# own CA. Both variables must be given on the command line, so nothing about the
+# private network lives in this repo:
+#   -e caddy_root_ca_src=/path/to/root.crt  -e caddy_root_ca_sha256=<64 hex digits>
+# The certificate is refused unless its SHA-256 fingerprint matches. It is added
+# to the system store (curl and friends) and to the user's NSS database, which is
+# the store Chromium/Electron reads on Linux.
+
+- name: Install Obsidian
+  when: ansible_facts['architecture'] == 'x86_64'
+  vars:
+    obsidian_version: 1.15.1
+    obsidian_sha256: 09074f0635ecf366307d808d0fec06c01a87a0bcc66da6d34126ceece0eb8519
+    obsidian_home: "{{ ansible_facts['env']['HOME'] }}/.local"
+    obsidian_app: "{{ ansible_facts['env']['HOME'] }}/.local/obsidian"
+    obsidian_vault_dir: "{{ ansible_facts['env']['HOME'] }}/Documents/Obsidian Vaults/Consolidated Home"
+  block:
+
+  - name: Create the Obsidian directories
+    file:
+      path: "{{ item }}"
+      state: directory
+      mode: '0755'
+    loop:
+      - "{{ obsidian_home }}/bin"
+      - "{{ obsidian_home }}/share/applications"
+      - "{{ ansible_facts['env']['HOME'] }}/.cache/obsidian"
+      - "{{ obsidian_vault_dir }}"
+
+  - name: Download the Obsidian release
+    get_url:
+      url: "https://github.com/obsidianmd/obsidian-releases/releases/download/v{{ obsidian_version }}/obsidian-{{ obsidian_version }}.tar.gz"
+      dest: "{{ ansible_facts['env']['HOME'] }}/.cache/obsidian/obsidian-{{ obsidian_version }}.tar.gz"
+      checksum: "sha256:{{ obsidian_sha256 }}"
+      mode: '0644'
+
+  - name: Look for this Obsidian version
+    stat:
+      path: "{{ obsidian_app }}/.version-{{ obsidian_version }}"
+    register: obsidian_installed
+
+  - name: Remove the previous Obsidian version
+    file:
+      path: "{{ obsidian_app }}"
+      state: absent
+    when: not obsidian_installed.stat.exists
+
+  - name: Create the Obsidian install directory
+    file:
+      path: "{{ obsidian_app }}"
+      state: directory
+      mode: '0755'
+
+  - name: Unpack Obsidian
+    unarchive:
+      src: "{{ ansible_facts['env']['HOME'] }}/.cache/obsidian/obsidian-{{ obsidian_version }}.tar.gz"
+      dest: "{{ obsidian_app }}"
+      remote_src: yes
+      extra_opts: [--strip-components=1]
+    when: not obsidian_installed.stat.exists
+
+  - name: Mark the installed Obsidian version
+    copy:
+      content: "{{ obsidian_version }}\n"
+      dest: "{{ obsidian_app }}/.version-{{ obsidian_version }}"
+      mode: '0644'
+    when: not obsidian_installed.stat.exists
+
+  - name: Put obsidian on the PATH
+    file:
+      src: "{{ obsidian_app }}/obsidian"
+      dest: "{{ obsidian_home }}/bin/obsidian"
+      state: link
+
+  # The release ships no launcher. --ozone-platform-hint=auto runs it natively
+  # on Wayland (COSMIC) instead of through XWayland, which blurs a HiDPI panel.
+  # The scheme handler lets obsidian:// links open the app.
+  - name: Install the Obsidian launcher
+    copy:
+      dest: "{{ obsidian_home }}/share/applications/obsidian.desktop"
+      mode: '0644'
+      content: |
+        [Desktop Entry]
+        Name=Obsidian
+        Comment=Knowledge base
+        Exec={{ obsidian_app }}/obsidian --ozone-platform-hint=auto %U
+        Icon={{ obsidian_app }}/resources/icon.png
+        Terminal=false
+        Type=Application
+        Categories=Office;
+        MimeType=x-scheme-handler/obsidian;
+        StartupWMClass=obsidian
+
+- name: Trust a private CA for Obsidian sync
+  when:
+    - caddy_root_ca_src is defined
+    - caddy_root_ca_sha256 is defined
+  vars:
+    nss_dir: "{{ ansible_facts['env']['HOME'] }}/.pki/nssdb"
+    ca_anchor: /etc/pki/ca-trust/source/anchors/private-root-ca.crt
+  block:
+
+  - name: Install the NSS tools
+    become: yes
+    dnf:
+      name: nss-tools
+      state: present
+
+  - name: Read the CA certificate fingerprint
+    command: openssl x509 -in "{{ caddy_root_ca_src }}" -noout -fingerprint -sha256
+    register: ca_fingerprint
+    changed_when: false
+
+  - name: Refuse the certificate unless the fingerprint matches
+    assert:
+      that:
+        - (ca_fingerprint.stdout | regex_replace('^.*=', '') | replace(':', '') | lower) == (caddy_root_ca_sha256 | replace(':', '') | lower)
+      fail_msg: "{{ caddy_root_ca_src }} does not match caddy_root_ca_sha256, not trusting it"
+      quiet: true
+
+  - name: Add the CA to the system trust store
+    become: yes
+    copy:
+      src: "{{ caddy_root_ca_src }}"
+      dest: "{{ ca_anchor }}"
+      remote_src: yes
+      owner: root
+      group: root
+      mode: '0644'
+    register: ca_system
+
+  - name: Rebuild the system trust store
+    become: yes
+    command: update-ca-trust
+    when: ca_system is changed
+
+  - name: Create the user NSS directory
+    file:
+      path: "{{ nss_dir }}"
+      state: directory
+      mode: '0700'
+
+  - name: Create the user NSS database
+    command: certutil -N -d "sql:{{ nss_dir }}" --empty-password
+    args:
+      creates: "{{ nss_dir }}/cert9.db"
+
+  - name: Look for the CA in the user NSS database
+    command: certutil -L -d "sql:{{ nss_dir }}" -n "Private root CA"
+    register: ca_in_nss
+    changed_when: false
+    failed_when: false
+
+  - name: Add the CA to the user NSS database
+    command: certutil -A -d "sql:{{ nss_dir }}" -n "Private root CA" -t "C,," -i "{{ caddy_root_ca_src }}"
+    when: ca_in_nss.rc != 0

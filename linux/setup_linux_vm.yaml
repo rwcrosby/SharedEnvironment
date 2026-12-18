@@ -24,6 +24,9 @@
   - import_tasks: includes/boot_messages.yaml
     when: ansible_facts['os_family'] == 'RedHat'
     tags: bootmsgs
+  - import_tasks: includes/obsidian.yaml
+    when: gui_apps
+    tags: obsidian
   - import_tasks: includes/nerd_font.yaml
     when: gui_apps
     tags: fonts
