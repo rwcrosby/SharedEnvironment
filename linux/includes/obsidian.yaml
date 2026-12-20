@@ -81,7 +81,7 @@
       state: link
 
   # The release ships no launcher. --ozone-platform-hint=auto runs it natively
-  # on Wayland (COSMIC) instead of through XWayland, which blurs a HiDPI panel.
+  # on Wayland (COSMIC, KDE Plasma) instead of through XWayland, which blurs a HiDPI panel.
   # The scheme handler lets obsidian:// links open the app.
   - name: Install the Obsidian launcher
     copy:
@@ -105,13 +105,17 @@
     - caddy_root_ca_sha256 is defined
   vars:
     nss_dir: "{{ ansible_facts['env']['HOME'] }}/.pki/nssdb"
-    ca_anchor: /etc/pki/ca-trust/source/anchors/private-root-ca.crt
+    # Fedora and Debian keep local CAs, the tool that rebuilds the store and
+    # certutil's package in different places. Debian wants a PEM file ending .crt.
+    ca_anchor: "{{ '/usr/local/share/ca-certificates/private-root-ca.crt' if ansible_facts['os_family'] == 'Debian' else '/etc/pki/ca-trust/source/anchors/private-root-ca.crt' }}"
+    ca_update: "{{ 'update-ca-certificates' if ansible_facts['os_family'] == 'Debian' else 'update-ca-trust' }}"
+    nss_tools: "{{ 'libnss3-tools' if ansible_facts['os_family'] == 'Debian' else 'nss-tools' }}"
   block:
 
   - name: Install the NSS tools
     become: yes
-    dnf:
-      name: nss-tools
+    package:
+      name: "{{ nss_tools }}"
       state: present
 
   - name: Read the CA certificate fingerprint
@@ -139,7 +143,7 @@
 
   - name: Rebuild the system trust store
     become: yes
-    command: update-ca-trust
+    command: "{{ ca_update }}"
     when: ca_system is changed
 
   - name: Create the user NSS directory

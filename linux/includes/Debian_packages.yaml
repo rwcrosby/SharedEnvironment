@@ -1,14 +1,69 @@
+---
+
+# Debian (13 "trixie" and later). The same tool set as Fedora_packages.yaml.
+
 - name: Install utilities
   become: yes
   apt:
     update_cache: true
     pkg:
       - aptitude
+      - avahi-daemon
+      - bat
       - direnv
+      - duf
+      - hexyl
       - htop
-      - net-tools
-      - tmux
+      - iperf3
       - mc
-      - podman
+      - ncdu
+      - net-tools
       - openssh-server
+      - podman
+      - tmux
       - zsh
+
+# On Debian the unit is "ssh"; "sshd" is only an alias and cannot be enabled.
+- name: Enable ssh and avahi
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - ssh
+    - avahi-daemon
+
+# apt-key is gone in Debian 13, so the keyring goes in /usr/share/keyrings and
+# the source is a deb822 file that names it with Signed-By. The file is written
+# here rather than downloaded so its contents are visible in the repo.
+- name: GUI Apps
+  become: true
+  when: gui_apps
+  block:
+
+  - name: Add the Brave signing key
+    get_url:
+      url: https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+      dest: /usr/share/keyrings/brave-browser-archive-keyring.gpg
+      mode: '0644'
+
+  - name: Add the Brave repo
+    copy:
+      dest: /etc/apt/sources.list.d/brave-browser-release.sources
+      mode: '0644'
+      content: |
+        # Managed by ansible (linux/includes/Debian_packages.yaml)
+        Types: deb
+        URIs: https://brave-browser-apt-release.s3.brave.com
+        Suites: stable
+        Components: main
+        Architectures: amd64 arm64
+        Signed-By: /usr/share/keyrings/brave-browser-archive-keyring.gpg
+    register: brave_repo
+
+  - name: Install Brave
+    apt:
+      update_cache: "{{ brave_repo is changed }}"
+      pkg:
+        - brave-browser

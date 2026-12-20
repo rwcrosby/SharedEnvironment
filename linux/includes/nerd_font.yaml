@@ -2,9 +2,9 @@
 
 # Hack Nerd Font, the same family used on the Mac. The zsh prompt and the
 # tmux-powerline status line draw Powerline arrows and Nerd Font icons, which
-# show as empty boxes in a terminal font without them. Fedora does not package
-# a Nerd Font, so it comes from the Nerd Fonts release, pinned and checked
-# against the SHA-256 that GitHub publishes for the asset.
+# show as empty boxes in a terminal font without them. Neither Fedora nor
+# Debian packages a Nerd Font, so it comes from the Nerd Fonts release, pinned
+# and checked against the SHA-256 that GitHub publishes for the asset.
 
 - name: Install Hack Nerd Font
   vars:
@@ -62,4 +62,46 @@
     copy:
       dest: "{{ ansible_facts['env']['HOME'] }}/.config/cosmic/com.system76.CosmicTerm/v1/font_name"
       content: '"Hack Nerd Font Mono"'
+      mode: '0644'
+
+# KDE Plasma's Konsole: a profile that uses the font, made the default. Only
+# the keys named here are set, so other changes made in Konsole's settings
+# survive. Konsole reads the default profile when a window opens.
+- name: Look for Konsole
+  stat:
+    path: /usr/bin/konsole
+  register: konsole
+
+- name: Use the Nerd Font in Konsole
+  when: konsole.stat.exists
+  vars:
+    konsole_profile: Hack Nerd Font
+  block:
+
+  - name: Create the Konsole profile directory
+    file:
+      path: "{{ ansible_facts['env']['HOME'] }}/.local/share/konsole"
+      state: directory
+      mode: '0755'
+
+  - name: Create the Konsole profile
+    community.general.ini_file:
+      path: "{{ ansible_facts['env']['HOME'] }}/.local/share/konsole/{{ konsole_profile }}.profile"
+      section: "{{ item.section }}"
+      option: "{{ item.option }}"
+      value: "{{ item.value }}"
+      no_extra_spaces: true
+      mode: '0644'
+    loop:
+      - { section: General, option: Name, value: "{{ konsole_profile }}" }
+      - { section: General, option: Parent, value: FALLBACK/ }
+      - { section: Appearance, option: Font, value: "Hack Nerd Font Mono,11,-1,5,400,0,0,0,0,0,0,0,0,0,0,1" }
+
+  - name: Make it Konsole's default profile
+    community.general.ini_file:
+      path: "{{ ansible_facts['env']['HOME'] }}/.config/konsolerc"
+      section: Desktop Entry
+      option: DefaultProfile
+      value: "{{ konsole_profile }}.profile"
+      no_extra_spaces: true
       mode: '0644'

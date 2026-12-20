@@ -1,14 +1,16 @@
 ---
 
-# VS Code, Zed and lazygit for RedHat-family hosts (Fedora). Not covered: the
-# Debian and Ubuntu includes, which have their own package lists.
+# VS Code, Zed and lazygit for Fedora (RedHat family) and Debian hosts.
+# Not covered: Ubuntu, which has no lazygit package on older releases.
 #
 #   lazygit  from the distribution repos
-#   VS Code  from Microsoft's yum repo (gpgcheck on, key fetched from Microsoft)
-#   Zed      not packaged for Fedora and not on Flathub here, so the release
-#            tarball is unpacked under ~/.local the way Zed's own install.sh does
-#            it, pinned and checked against the SHA-256 GitHub publishes for it.
-#            Running install.sh would pipe a remote script into a shell.
+#   VS Code  from Microsoft's repo (yum on Fedora, apt on Debian), signature
+#            checking on, key fetched from Microsoft
+#   Zed      not packaged for either distribution and not on Flathub here, so
+#            the release tarball is unpacked under ~/.local the way Zed's own
+#            install.sh does it, pinned and checked against the SHA-256 GitHub
+#            publishes for it. Running install.sh would pipe a remote script
+#            into a shell.
 #
 # To move Zed to a newer release, change zed_version and zed_sha256 together.
 # The checksum protects against a corrupted download; it comes from the same
@@ -16,7 +18,7 @@
 
 - name: Install lazygit
   become: yes
-  dnf:
+  package:
     name: lazygit
     state: present
 
@@ -24,21 +26,65 @@
   when: gui_apps
   block:
 
-  - name: Add the Microsoft VS Code repo
+  - name: VS Code - RedHat family
+    when: ansible_facts['os_family'] == 'RedHat'
     become: yes
-    yum_repository:
-      name: code
-      description: Visual Studio Code
-      baseurl: https://packages.microsoft.com/yumrepos/vscode
-      gpgkey: https://packages.microsoft.com/keys/microsoft.asc
-      gpgcheck: true
-      enabled: true
+    block:
 
-  - name: Install VS Code
+    - name: Add the Microsoft VS Code repo
+      yum_repository:
+        name: code
+        description: Visual Studio Code
+        baseurl: https://packages.microsoft.com/yumrepos/vscode
+        gpgkey: https://packages.microsoft.com/keys/microsoft.asc
+        gpgcheck: true
+        enabled: true
+
+    - name: Install VS Code
+      dnf:
+        name: code
+        state: present
+
+  # The code package's postinst offers to add its own copy of this repo. Two
+  # sources for one URI with different Signed-By values make apt refuse to
+  # run, so the offer is declined before the package is installed.
+  - name: VS Code - Debian
+    when: ansible_facts['os_family'] == 'Debian'
     become: yes
-    dnf:
-      name: code
-      state: present
+    block:
+
+    - name: Add the Microsoft signing key
+      get_url:
+        url: https://packages.microsoft.com/keys/microsoft.asc
+        dest: /usr/share/keyrings/microsoft-vscode.asc
+        mode: '0644'
+
+    - name: Add the Microsoft VS Code repo
+      copy:
+        dest: /etc/apt/sources.list.d/vscode.sources
+        mode: '0644'
+        content: |
+          # Managed by ansible (linux/includes/dev_tools.yaml)
+          Types: deb
+          URIs: https://packages.microsoft.com/repos/code
+          Suites: stable
+          Components: main
+          Architectures: amd64 arm64 armhf
+          Signed-By: /usr/share/keyrings/microsoft-vscode.asc
+      register: vscode_repo
+
+    - name: Stop the code package adding its own repo
+      debconf:
+        name: code
+        question: code/add-microsoft-repo
+        vtype: boolean
+        value: 'false'
+
+    - name: Install VS Code
+      apt:
+        name: code
+        state: present
+        update_cache: "{{ vscode_repo is changed }}"
 
   - name: Install Zed
     when: ansible_facts['architecture'] == 'x86_64'

@@ -19,10 +19,10 @@
   - import_tasks: includes/config_files.yaml
   - import_tasks: includes/install_python.yaml
   - import_tasks: includes/dev_tools.yaml
-    when: ansible_facts['os_family'] == 'RedHat'
+    when: ansible_facts['os_family'] == 'RedHat' or ansible_facts['distribution'] == 'Debian'
     tags: devtools
   - import_tasks: includes/boot_messages.yaml
-    when: ansible_facts['os_family'] == 'RedHat'
+    when: ansible_facts['os_family'] == 'RedHat' or ansible_facts['distribution'] == 'Debian'
     tags: bootmsgs
   - import_tasks: includes/obsidian.yaml
     when: gui_apps
@@ -31,6 +31,9 @@
     when: gui_apps
     tags: fonts
   - import_tasks: includes/gnome_customization.yaml
+  # Written for Fedora (dnf, dracut, SELinux); not yet for Debian.
   - import_tasks: includes/mbp2015.yaml
-    when: ansible_facts['product_name'] is search('^MacBookPro')
+    when:
+      - ansible_facts['product_name'] is search('^MacBookPro')
+      - ansible_facts['os_family'] == 'RedHat'
     tags: mbp2015

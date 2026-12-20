@@ -1,5 +1,8 @@
 ---
 
+# RedHat family (Fedora, BLS entries managed by grubby): the first two blocks.
+# Debian (GRUB from /etc/default/grub): the last block, see there.
+#
 # Show the kernel and systemd startup and shutdown messages instead of the
 # Plymouth splash. "rhgb" starts the splash and "quiet" hides the messages, so
 # both are removed. That alone is not enough: plymouth-start.service still runs
@@ -26,6 +29,7 @@
 # arguments are read from the entries, not from grub.cfg.
 
 - name: Remove the splash and quiet arguments
+  when: ansible_facts['os_family'] == 'RedHat'
   become: yes
   vars:
     splash_args:
@@ -58,6 +62,7 @@
     loop: "{{ splash_args }}"
 
 - name: Disable Plymouth and show systemd status on the console
+  when: ansible_facts['os_family'] == 'RedHat'
   become: yes
   vars:
     show_args:
@@ -74,3 +79,43 @@
   - name: Add them to the installed boot entries
     command: grubby --update-kernel=ALL --args="{{ show_args | join(' ') }}"
     when: bls_missing.stdout | int > 0
+
+# Debian keeps the arguments in GRUB_CMDLINE_LINUX_DEFAULT ("quiet", plus
+# "splash" when Plymouth is installed) and builds grub.cfg from it with
+# update-grub. The new value is computed from the current one, so any other
+# arguments on that line are kept.
+- name: Show boot messages - Debian
+  when: ansible_facts['os_family'] == 'Debian'
+  become: yes
+  vars:
+    drop_args: [quiet, splash]
+    add_args: [plymouth.enable=0, systemd.show_status=1]
+  block:
+
+  - name: Read the GRUB defaults
+    slurp:
+      src: /etc/default/grub
+    register: grub_default
+
+  - name: Work out the new kernel arguments
+    set_fact:
+      grub_args_new: >-
+        {{ (grub_args_now | reject('in', drop_args) | list
+            + (add_args | reject('in', grub_args_now) | list)) | join(' ') }}
+    vars:
+      grub_args_now: >-
+        {{ (grub_default.content | b64decode
+            | regex_findall('(?m)^GRUB_CMDLINE_LINUX_DEFAULT="([^"]*)"')
+            | first | default('')).split() }}
+
+  - name: Set GRUB_CMDLINE_LINUX_DEFAULT
+    lineinfile:
+      path: /etc/default/grub
+      regexp: '^GRUB_CMDLINE_LINUX_DEFAULT='
+      line: 'GRUB_CMDLINE_LINUX_DEFAULT="{{ grub_args_new }}"'
+      backup: yes
+    register: grub_line
+
+  - name: Rebuild grub.cfg
+    command: update-grub
+    when: grub_line is changed

@@ -2,26 +2,30 @@
 
 - name: Install Python dependencies - apt
   become: yes
+  # Names that exist on Debian 13 and current Ubuntu. libncurses5-dev,
+  # libreadline6-dev, lzma and lzma-dev are gone from Debian 13; libzstd-dev is
+  # for the compression.zstd module that Python 3.14 added.
   apt:
     pkg:
       - build-essential
       - gcc
-      - libbz2-dev 
-      - libffi-dev 
-      - libgdbm-dev 
-      - libgdbm-compat-dev 
+      - libbz2-dev
+      - libffi-dev
+      - libgdbm-dev
+      - libgdbm-compat-dev
       - liblzma-dev
-      - libncurses5-dev 
-      - libreadline6-dev 
-      - libsqlite3-dev 
+      - libncurses-dev
+      - libreadline-dev
+      - libsqlite3-dev
       - libssl-dev
-      - lzma 
-      - lzma-dev 
+      - libzstd-dev
+      - make
       - pkg-config
       - python3-virtualenv
       - python3-pip
-      - tk-dev 
-      - uuid-dev 
+      - tk-dev
+      - uuid-dev
+      - xz-utils
       - zlib1g-dev
   when: ansible_facts['pkg_mgr'] == "apt"
 
