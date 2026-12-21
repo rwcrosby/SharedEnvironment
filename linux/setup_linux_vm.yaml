@@ -37,3 +37,6 @@
       - ansible_facts['product_name'] is search('^MacBookPro')
       - ansible_facts['os_family'] == 'RedHat'
     tags: mbp2015
+  - import_tasks: includes/macbook8_1.yaml
+    when: ansible_facts['product_name'] == 'MacBook8,1'
+    tags: macbook8_1

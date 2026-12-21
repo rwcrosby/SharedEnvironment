@@ -22,6 +22,69 @@
     name: lazygit
     state: present
 
+# Claude Code from Anthropic's signed apt repository, stable channel (about a
+# week behind latest, skips releases with major regressions). Debian only for
+# now; Fedora has an equivalent dnf repo, not added here.
+# A package install does not update itself; it updates with apt upgrade.
+# The key is only trusted if its fingerprint is the one Anthropic publishes
+# (https://code.claude.com/docs/en/setup, "Install with Linux package managers").
+# To follow the latest channel instead, change both "stable"s in the source to
+# "latest".
+- name: Claude Code - Debian
+  when: ansible_facts['os_family'] == 'Debian'
+  become: yes
+  vars:
+    claude_code_key: /etc/apt/keyrings/claude-code.asc
+    claude_code_fingerprint: 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+  block:
+
+  - name: Create the apt keyring directory
+    file:
+      path: /etc/apt/keyrings
+      state: directory
+      mode: '0755'
+
+  - name: Add the Claude Code signing key
+    get_url:
+      url: https://downloads.claude.ai/keys/claude-code.asc
+      dest: "{{ claude_code_key }}"
+      mode: '0644'
+
+  # Primary key fingerprints only: the "fpr" record right after each "pub".
+  - name: Read the Claude Code key fingerprints
+    shell: >-
+      gpg --show-keys --with-colons "{{ claude_code_key }}"
+      | awk -F: '/^pub:/ { p = 1; next } p && /^fpr:/ { print $10; p = 0 }'
+    register: claude_code_key_info
+    changed_when: false
+    check_mode: no
+
+  - name: Refuse the key unless it is Anthropic's
+    assert:
+      that:
+        - claude_code_key_info.stdout_lines == [claude_code_fingerprint]
+      fail_msg: "{{ claude_code_key }} has fingerprints {{ claude_code_key_info.stdout_lines }}, expected only {{ claude_code_fingerprint }}"
+      quiet: true
+
+  - name: Add the Claude Code repo
+    copy:
+      dest: /etc/apt/sources.list.d/claude-code.sources
+      mode: '0644'
+      content: |
+        # Managed by ansible (linux/includes/dev_tools.yaml)
+        Types: deb
+        URIs: https://downloads.claude.ai/claude-code/apt/stable
+        Suites: stable
+        Components: main
+        Signed-By: {{ claude_code_key }}
+    register: claude_code_repo
+
+  - name: Install Claude Code
+    apt:
+      name: claude-code
+      state: present
+      update_cache: "{{ claude_code_repo is changed }}"
+
 - name: GUI developer tools
   when: gui_apps
   block:

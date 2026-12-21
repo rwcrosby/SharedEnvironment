@@ -1,0 +1,87 @@
+---
+# 12-inch Retina MacBook (early 2015, MacBook8,1). Cheetah, Debian 13.
+# Only included on that model, see setup_linux_vm.yaml.
+#
+# Nothing needed for: fans (there are none, the machine is fanless), power
+# profiles (Debian's power-profiles-daemon is running), Wi-Fi firmware
+# (firmware-brcm80211 carries the BCM4350 files) or SELinux (not used).
+# Not working and not covered: the FaceTime HD camera (no in-tree driver).
+
+- name: Install temperature sensor tools
+  become: yes
+  package:
+    name: lm-sensors
+    state: present
+
+# The keyboard and touchpad are on SPI (applespi), not USB, so the function key
+# option belongs to applespi, not hid_apple.
+# applespi fnmode: 0 Fn disabled, 1 media keys first (the default), 2 F1-F12
+# first. The modprobe option makes it stick across boots; the sysfs write makes
+# it take effect now.
+- name: Make the function keys work without Fn
+  become: yes
+  copy:
+    dest: /etc/modprobe.d/applespi.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by ansible (linux/includes/macbook8_1.yaml)
+      options applespi fnmode=2
+
+# applespi is in the initramfs, so at boot it reads the initramfs's copy of
+# /etc/modprobe.d (the same trap as hid_apple on Ariel). Rebuild the running
+# kernel's initramfs when it lacks the file. New kernels pick it up when built.
+- name: Check that the running kernel's initramfs carries the option
+  become: yes
+  shell: lsinitramfs /boot/initrd.img-{{ ansible_facts['kernel'] }} | grep -q 'etc/modprobe.d/applespi.conf'
+  register: initrd_has_fnmode
+  changed_when: false
+  failed_when: false
+  check_mode: no
+
+- name: Rebuild the initramfs so the function key option applies at boot
+  become: yes
+  command: update-initramfs -u -k {{ ansible_facts['kernel'] }}
+  when: initrd_has_fnmode.rc != 0
+
+- name: Apply the function key mode to the running kernel
+  become: yes
+  shell: |
+    f=/sys/module/applespi/parameters/fnmode
+    [ -w "$f" ] || exit 0
+    [ "$(cat "$f")" = 2 ] && exit 0
+    echo 2 > "$f" && echo changed
+  register: fnmode_now
+  changed_when: "'changed' in fnmode_now.stdout"
+
+# The keyboard and touchpad die after every resume from deep sleep (S3): the
+# LPSS power domain behind the SPI controller loses its private registers and
+# the kernel does not restore them, so applespi logs "SPI transfer timed out"
+# until a reboot. A fix was posted in July 2026 ("spi: pxa2xx: MacBook8,1 quirk
+# and LPSS S3 resume fixes") but is not in Debian's 6.12. s2idle keeps the
+# block powered, and a test suspend and timed wake came back with the keyboard
+# working (2026-12-20). Cost: Broadwell has no S0ix, so s2idle drains the
+# battery faster than S3. Remove this file once the kernel has the fix.
+# systemd-sleep writes the mode to /sys/power/mem_sleep at each suspend.
+- name: Suspend with s2idle instead of deep sleep
+  become: yes
+  block:
+
+  - name: Create the systemd sleep drop-in directory
+    file:
+      path: /etc/systemd/sleep.conf.d
+      state: directory
+      mode: '0755'
+
+  - name: Use s2idle for suspend
+    copy:
+      dest: /etc/systemd/sleep.conf.d/macbook8_1-s2idle.conf
+      mode: '0644'
+      content: |
+        # Managed by ansible (linux/includes/macbook8_1.yaml)
+        # Deep sleep (S3) loses the SPI keyboard and touchpad on this model.
+        [Sleep]
+        MemorySleepMode=s2idle
+
+- import_tasks: wifi_off_when_wired.yaml

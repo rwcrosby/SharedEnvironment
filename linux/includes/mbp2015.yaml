@@ -86,44 +86,5 @@
   register: restorecon
   changed_when: "'Relabeled' in restorecon.stdout"
 
-# Ariel sits on a dock with USB ethernet. With wifi also up it holds two leases
-# on the same subnet and its DNS name follows whichever registered last. So:
-# radio off while a wired link is up, back on when the wired link drops
-# (undocked, or after resuming without the dock).
-- name: Turn wifi off while a wired link is up
-  become: yes
-  copy:
-    dest: /etc/NetworkManager/dispatcher.d/70-wifi-off-when-wired
-    owner: root
-    group: root
-    mode: '0755'
-    content: |
-      #!/bin/sh
-      # Managed by ansible (linux/includes/mbp2015.yaml)
-      IFACE="$1"
-      ACTION="$2"
-      # Match on the interface name, not on nmcli: when a USB adapter is
-      # unplugged the device is gone and nmcli can no longer say what it was.
-      case "$IFACE" in
-        en*|eth*) ;;
-        *) exit 0 ;;
-      esac
-      case "$ACTION" in
-        up)
-          nmcli radio wifi off
-          ;;
-        down)
-          # Only bring wifi back if no other wired link is still connected.
-          if ! nmcli -t -f DEVICE,TYPE,STATE device | awk -F: -v i="$IFACE" \
-               '$2 == "ethernet" && $3 == "connected" && $1 != i { f = 1 } END { exit !f }'; then
-            nmcli radio wifi on
-          fi
-          ;;
-      esac
-      exit 0
-
-- name: Restore the SELinux context on the dispatcher script
-  become: yes
-  command: restorecon -v /etc/NetworkManager/dispatcher.d/70-wifi-off-when-wired
-  register: restorecon_nm
-  changed_when: "'Relabeled' in restorecon_nm.stdout"
+# Ariel sits on a dock with USB ethernet: wifi off while a wired link is up.
+- import_tasks: wifi_off_when_wired.yaml
