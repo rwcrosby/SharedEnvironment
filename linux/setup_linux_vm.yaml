@@ -27,6 +27,9 @@
   - import_tasks: includes/obsidian.yaml
     when: gui_apps
     tags: obsidian
+  - import_tasks: includes/cad_apps.yaml
+    when: gui_apps and ansible_facts['virtualization_type'] != "wsl"
+    tags: cad
   - import_tasks: includes/nerd_font.yaml
     when: gui_apps
     tags: fonts
