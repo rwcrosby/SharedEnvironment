@@ -15,3 +15,76 @@
     pkg:
       - dconf
   when: ansible_facts['distribution'] == "RedHat"
+
+- name: Use 24 hour clock on the GDM login screen
+  become: yes
+  block:
+    - name: Create GDM dconf profile
+      copy:
+        dest: /etc/dconf/profile/gdm
+        content: |
+          user-db:user
+          system-db:gdm
+          file-db:/usr/share/gdm/greeter-dconf-defaults
+        mode: "0644"
+
+    - name: Ensure GDM dconf directory exists
+      file:
+        path: /etc/dconf/db/gdm.d
+        state: directory
+        mode: "0755"
+
+    - name: Set 24 hour clock for GDM
+      copy:
+        dest: /etc/dconf/db/gdm.d/01-clock-format
+        content: |
+          [org/gnome/desktop/interface]
+          clock-format='24h'
+        mode: "0644"
+
+    - name: Update dconf database
+      command: dconf update
+      changed_when: true
+
+- name: Use 24 hour clock for the user session and lock screen
+  become: no
+  community.general.dconf:
+    key: /org/gnome/desktop/interface/clock-format
+    value: "'24h'"
+    state: present
+
+# SDDM's greeter clock follows the locale, so give it a 24 hour LC_TIME.
+- name: Check for SDDM
+  stat:
+    path: /usr/lib/systemd/system/sddm.service
+  register: sddm_unit
+
+- name: Use 24 hour clock on the SDDM login screen
+  become: yes
+  when: sddm_unit.stat.exists
+  block:
+    - name: Enable en_DK.UTF-8 locale
+      lineinfile:
+        path: /etc/locale.gen
+        regexp: '^#?\s*en_DK.UTF-8 UTF-8'
+        line: 'en_DK.UTF-8 UTF-8'
+      register: locale_gen_line
+
+    - name: Generate locales
+      command: locale-gen
+      when: locale_gen_line.changed
+
+    - name: Create SDDM config directory
+      file:
+        path: /etc/sddm.conf.d
+        state: directory
+        mode: "0755"
+
+    # The greeter does not inherit the service environment; it must be passed here.
+    - name: Set greeter locale for 24 hour time
+      copy:
+        dest: /etc/sddm.conf.d/24h-clock.conf
+        content: |
+          [General]
+          GreeterEnvironment=LC_TIME=en_DK.UTF-8,LC_ALL=en_DK.UTF-8
+        mode: "0644"
