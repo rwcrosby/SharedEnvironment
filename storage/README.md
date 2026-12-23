@@ -240,7 +240,7 @@ Exits non-zero if any dataset had a problem.
 ---
 
 #### `zfsPushToZfsRent.sh`
-Pushes this host's encryption roots to the off-site pool on zfs.rent. Run as root on `zorro` or `winston`; needs `Host zfsrent` in root's `~/.ssh/config`. **Not yet rehearsed against real ZFS.** Design: vault note "HowTo - zfs.rent Backup".
+Pushes this host's encryption roots to the off-site pool on zfs.rent. Run as root on `zorro` or `winston`; needs `Host zfsrent` in root's `~/.ssh/config`. Rehearsed 2026-12-23 against file-backed pools, not over SSH. A dataset destroyed and recreated under the same name (a rebuilt container) blocks its stream until an admin renames or destroys the old copy on the slot. A push that only partly arrived is finished one dataset at a time on the next run, because ZFS can lose snapshots when a raw recursive stream repeats ones already received (openzfs/zfs#11081). Design: vault note "HowTo - zfs.rent Backup".
 
 ```bash
 ./zfsPushToZfsRent.sh -n            # read-only: base and approximate size per root
