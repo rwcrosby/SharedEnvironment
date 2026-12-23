@@ -239,6 +239,18 @@ Exits non-zero if any dataset had a problem.
 
 ---
 
+#### `zfsPushToZfsRent.sh`
+Pushes this host's encryption roots to the off-site pool on zfs.rent. Run as root on `zorro` or `winston`; needs `Host zfsrent` in root's `~/.ssh/config`. **Not yet rehearsed against real ZFS.** Design: vault note "HowTo - zfs.rent Backup".
+
+```bash
+./zfsPushToZfsRent.sh -n            # read-only: base and approximate size per root
+./zfsPushToZfsRent.sh               # push every root on this host
+./zfsPushToZfsRent.sh incus1        # one root, by its name under rentpool
+# zorro: zorro, incus1. winston: nas_hdd/{Home,Users,TimeMachine,Obsidian,couchdb}
+```
+
+---
+
 ### Restore
 
 #### `rsyncRootFromSnapshot.sh`
