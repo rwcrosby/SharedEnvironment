@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly zfs.rent off-site copy health
+
+[Timer]
+OnCalendar=hourly
+OnBootSec=10min
+RandomizedDelaySec=2min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

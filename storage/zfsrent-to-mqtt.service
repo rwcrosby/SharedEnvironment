@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish zfs.rent off-site copy health to MQTT
+Wants=network-online.target
+After=network-online.target zfs-import.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zfsrent-to-mqtt
+StateDirectory=zfsrent-to-mqtt
+Nice=10
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+ProtectSystem=full
+# read-only, not yes: it needs root's ssh config and key for `zfsrent`
+ProtectHome=read-only
+PrivateTmp=yes

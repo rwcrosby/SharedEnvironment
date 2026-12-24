@@ -1,0 +1,14 @@
+[Unit]
+Description=Push encrypted snapshots to zfs.rent
+Wants=network-online.target
+After=network-online.target zfs-import.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zfsPushToZfsRent.sh
+Nice=10
+# A hung push must not block the following night's run. An interrupted receive
+# is resumed by the next push.
+TimeoutStartSec=22h
+NoNewPrivileges=yes
+PrivateTmp=yes

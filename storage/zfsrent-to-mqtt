@@ -1,0 +1,372 @@
+#!/usr/bin/python3
+"""zfsrent-to-mqtt — publish the health of the zfs.rent off-site copy to MQTT.
+
+Runs hourly on zorro. Asks the slot (ssh, forced-command gate: `status` and
+`list <root>`) and publishes two verdicts for Home Assistant:
+
+  slot problem   the slot cannot be reached, the pool is not healthy, it is
+                 over its capacity limit, or a key is loaded on it
+  backup stale   a stream's newest COMPLETE copy is older than max_age_hours
+
+"Complete" for a stream with a local source (zorro's own) means: the newest
+marker whose every source snapshot GUID is on the slot. For a stream pushed by
+another host it means: every dataset under the slot root carries the marker.
+
+The last verified copy of each stream is remembered, so age keeps counting
+while the slot is unreachable.
+
+--dry-run prints what would be published, connects to no broker and writes no
+state. It does contact the slot.
+
+Config: /etc/zfsrent-to-mqtt.conf (0600 root):
+  [mqtt]      host, port, username, password
+  [publisher] host_id, ssh_host, expire_after, max_age_hours, max_capacity
+  [streams]   <slot root> = <local source dataset, or empty if pushed elsewhere>
+
+See Systems vault: Systems Administration/Backup/HowTo - zfs.rent Backup.
+"""
+
+import argparse
+import configparser
+import datetime
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import syslog
+import time
+
+CONF = "/etc/zfsrent-to-mqtt.conf"
+DISCOVERY_PREFIX = "homeassistant"
+ZFS = "/usr/sbin/zfs"
+MARKER_RE = re.compile(r"^zfsrent-(?:seed-)?(\d{8})(?:-(\d{4}|\d{6}))?$")
+ATTEMPTS, RETRY_WAIT = 3, 60
+
+syslog.openlog("zfsrent-to-mqtt", syslog.LOG_PID, syslog.LOG_DAEMON)
+
+
+def log(msg, prio=syslog.LOG_INFO):
+    syslog.syslog(prio, msg)
+    if sys.stderr.isatty():
+        print(msg, file=sys.stderr)
+
+
+def epoch_iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def dumps(obj):
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True)
+
+
+def load_config(path):
+    cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+    cp.optionxform = str
+    with open(path) as f:
+        cp.read_file(f)
+    pub = dict(cp["publisher"]) if cp.has_section("publisher") else {}
+    return {
+        "mqtt": dict(cp["mqtt"]),
+        "host": pub.get("host_id", socket.gethostname().split(".")[0]),
+        "ssh_host": pub.get("ssh_host", "zfsrent"),
+        "expire_after": int(pub.get("expire_after", 11700)),
+        "max_age_hours": float(pub.get("max_age_hours", 36)),
+        "max_capacity": int(pub.get("max_capacity", 80)),
+        "streams": dict(cp["streams"]),
+    }
+
+
+# --------------------------------------------------------------------------- slot
+
+def gate(ssh_host, *args, attempts=1):
+    """Run one gate verb. Returns stdout; raises RuntimeError on failure."""
+    cmd = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", ssh_host, *args]
+    err = ""
+    for i in range(attempts):
+        if i:
+            time.sleep(RETRY_WAIT)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            err = "timed out"
+            continue
+        if p.returncode == 0:
+            return p.stdout
+        lines = p.stderr.strip().splitlines()
+        err = lines[-1] if lines else f"exit {p.returncode}"
+    raise RuntimeError(err)
+
+
+def parse_status(text):
+    s = {"health": None, "capacity": None, "free": None, "errors": None, "keys_loaded": None}
+    for line in text.splitlines():
+        if line.startswith("pool "):
+            f = line.split("\t")
+            if len(f) >= 6:
+                s["health"], s["free"] = f[1], f[4]
+                s["capacity"] = int(f[5].rstrip("%"))
+        elif line.startswith("errors "):
+            s["errors"] = line[len("errors "):].strip()
+        elif line.startswith("keys_loaded "):
+            s["keys_loaded"] = int(line.split()[1])
+    return s
+
+
+def slot_problems(s, max_capacity):
+    out = []
+    if s["health"] is None or s["errors"] is None or s["keys_loaded"] is None:
+        return ["the slot's status output is unreadable"]
+    if s["health"] != "ONLINE":
+        out.append(f"pool is {s['health']}")
+    if not s["errors"].endswith("is healthy"):
+        out.append(f"zpool status -x: {s['errors']}")
+    if s["capacity"] > max_capacity:
+        out.append(f"pool is {s['capacity']}% full (limit {max_capacity}%)")
+    if s["keys_loaded"] > 0:
+        out.append(f"{s['keys_loaded']} KEY(S) LOADED on the slot - the design has failed")
+    return out
+
+
+# ------------------------------------------------------------------------ streams
+
+def marker_time(name):
+    m = MARKER_RE.match(name)
+    day, clock = m.group(1), (m.group(2) or "").ljust(6, "0")
+    return int(datetime.datetime.strptime(day + clock, "%Y%m%d%H%M%S").timestamp())
+
+
+def local_snapshots(source):
+    p = subprocess.run([ZFS, "list", "-H", "-p", "-r", "-t", "snapshot",
+                        "-o", "name,guid,creation,createtxg", source],
+                       capture_output=True, text=True, timeout=300)
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip() or f"zfs list exit {p.returncode}")
+    return [line.split("\t") for line in p.stdout.splitlines() if line]
+
+
+def newest_complete(ssh_host, root, source):
+    """(marker name, epoch) of the newest complete copy, or None."""
+    # Source first, slot second: a push finishing in between then only adds to
+    # the slot, so a marker destroyed on the source cannot look incomplete.
+    local = local_snapshots(source) if source else None
+    remote = []
+    for line in gate(ssh_host, "list", root, attempts=2).splitlines():
+        name, guid, txg = line.split("\t")
+        ds, snap = name.split("/", 1)[1].split("@", 1)
+        remote.append((ds, snap, guid, int(txg)))
+
+    if source:
+        have = {guid for _, _, guid, _ in remote}
+        markers = []
+        for name, _, creation, txg in local:
+            ds, snap = name.split("@", 1)
+            if ds == source and MARKER_RE.match(snap):
+                markers.append((int(txg), snap, int(creation)))
+        for _, snap, creation in sorted(markers, reverse=True):
+            if all(guid in have for name, guid, _, _ in local if name.split("@", 1)[1] == snap):
+                return snap, creation
+        return None
+
+    datasets = {ds for ds, _, _, _ in remote}
+    mine = sorted(((txg, snap) for ds, snap, _, txg in remote
+                   if ds == root and MARKER_RE.match(snap)), reverse=True)
+    for _, snap in mine:
+        if {ds for ds, s, _, _ in remote if s == snap} >= datasets:
+            return snap, marker_time(snap)
+    return None
+
+
+def collect(cfg, state):
+    """Returns (slot status, slot problems, stale problems or None, streams)."""
+    slot = {"health": None, "capacity": None, "free": None, "errors": None, "keys_loaded": None}
+    problems = []
+    reachable = True
+    try:
+        slot = parse_status(gate(cfg["ssh_host"], "status", attempts=ATTEMPTS))
+        problems += slot_problems(slot, cfg["max_capacity"])
+    except RuntimeError as ex:
+        reachable = False
+        problems.append(f"cannot get status from the slot: {ex}")
+
+    stale, streams, now = [], {}, time.time()
+    for root, source in cfg["streams"].items():
+        verified = False
+        if reachable:
+            try:
+                found = newest_complete(cfg["ssh_host"], root, source)
+                verified = True
+                if found:
+                    state[root] = {"snapshot": found[0], "time": found[1]}
+                else:
+                    state.pop(root, None)
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as ex:
+                problems.append(f"cannot check {root}: {ex}")
+        last = state.get(root)
+        if last:
+            age = (now - last["time"]) / 3600
+            streams[root] = {"time": epoch_iso(last["time"]), "snapshot": last["snapshot"],
+                             "age_hours": round(age, 1), "checked_now": verified}
+            if age > cfg["max_age_hours"]:
+                stale.append(f"{root}: newest complete copy is {age:.0f} h old")
+        else:
+            streams[root] = {"time": None, "snapshot": None, "age_hours": None, "checked_now": verified}
+            if verified:
+                stale.append(f"{root}: no complete copy found")
+    known = any(s["time"] or s["checked_now"] for s in streams.values())
+    return slot, problems, (stale if known else None), streams
+
+
+# --------------------------------------------------------------------------- MQTT
+# Same publisher as zfs-to-mqtt: MQTT v5 + QoS 1, so an ACL denial comes back as
+# a PUBACK reason code instead of being silently dropped.
+
+class Publisher:
+    def __init__(self, cfg, client_id, dry_run=False):
+        self.dry_run = dry_run
+        self.sent, self.results, self.count = {}, {}, 0
+        if dry_run:
+            return
+        import paho.mqtt.client as mqtt
+        self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id,
+                             protocol=mqtt.MQTTv5)
+        self.c.username_pw_set(cfg["username"], cfg["password"])
+        self.conn_rc = None
+        self.c.on_connect = lambda c, u, f, rc, p: setattr(self, "conn_rc", rc)
+        self.c.on_publish = lambda c, u, mid, rc, p: self.results.__setitem__(mid, rc)
+        self.c.connect(cfg["host"], int(cfg.get("port", 1883)), keepalive=30)
+        self.c.loop_start()
+        deadline = time.monotonic() + 15
+        while self.conn_rc is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self.conn_rc is None or self.conn_rc.is_failure:
+            self.c.loop_stop()
+            raise ConnectionError(f"MQTT connect to {cfg['host']} failed: {self.conn_rc}")
+
+    def publish(self, topic, payload, retain=False):
+        data = payload if isinstance(payload, (str, bytes)) else dumps(payload)
+        self.count += 1
+        if self.dry_run:
+            print(f"{'R' if retain else '-'} {topic} {data}")
+            return
+        info = self.c.publish(topic, data, qos=1, retain=retain)
+        self.sent[info.mid] = topic
+
+    def close(self, timeout=30):
+        if self.dry_run:
+            return []
+        deadline = time.monotonic() + timeout
+        while len(self.results) < len(self.sent) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        failures = []
+        for mid, topic in self.sent.items():
+            rc = self.results.get(mid)
+            if rc is None:
+                failures.append(f"{topic}: no PUBACK")
+            elif rc.is_failure:
+                failures.append(f"{topic}: {rc}")
+        self.c.disconnect()
+        self.c.loop_stop()
+        return failures
+
+
+def publish(pub, cfg, slot, problems, stale, streams):
+    host = cfg["host"]
+    node = f"{host}_zfsrent"
+    base = f"estate/zfsrent/{host}"
+    state_topic = f"{base}/state"
+    device = {"identifiers": [node], "name": "zfs.rent backup", "manufacturer": "zfs.rent",
+              "model": "Off-site ZFS slot", "via_device": f"{host}_host"}
+
+    def entity(component, key, name, template, **extra):
+        cfg_doc = {"name": name, "unique_id": f"{node}_{key}", "state_topic": state_topic,
+                   "value_template": template, "expire_after": cfg["expire_after"],
+                   "device": device, "origin": {"name": "zfsrent-to-mqtt"}}
+        cfg_doc.update(extra)
+        pub.publish(f"{DISCOVERY_PREFIX}/{component}/{node}/{key}/config", cfg_doc, retain=True)
+
+    for key, name, field in (("slot_problem", "Slot problem", "slot"),
+                             ("backup_stale", "Backup stale", "stale")):
+        entity("binary_sensor", key, name,
+               "{{ value_json.%s_problem if value_json.%s_problem else 'None' }}" % (field, field),
+               device_class="problem", json_attributes_topic=state_topic,
+               json_attributes_template="{{ {'problems': value_json.%s_problems} | tojson }}" % field)
+    entity("sensor", "pool_health", "Pool health", "{{ value_json.health | default('None', true) }}")
+    entity("sensor", "capacity", "Pool used",
+           "{{ value_json.capacity if value_json.capacity is not none else 'None' }}",
+           unit_of_measurement="%", state_class="measurement")
+    entity("sensor", "free", "Pool free", "{{ value_json.free | default('None', true) }}")
+    entity("sensor", "keys_loaded", "Keys loaded",
+           "{{ value_json.keys_loaded if value_json.keys_loaded is not none else 'None' }}",
+           state_class="measurement")
+    for root in streams:
+        slug = re.sub(r"[^a-z0-9]+", "_", root.lower())
+        entity("sensor", f"copy_{slug}", f"Newest copy {root}",
+               "{{ value_json.streams['%s'].time | default('None', true) }}" % root,
+               device_class="timestamp", json_attributes_topic=state_topic,
+               json_attributes_template="{{ value_json.streams['%s'] | tojson }}" % root)
+
+    pub.publish(state_topic, {
+        **slot,
+        "slot_problem": "ON" if problems else "OFF",
+        "slot_problems": problems,
+        "stale_problem": None if stale is None else ("ON" if stale else "OFF"),
+        "stale_problems": stale or [],
+        "streams": streams,
+    }, retain=True)
+
+    hb_topic = f"{base}/publisher"
+    entity_hb = {"name": "Publisher last run", "unique_id": f"{node}_publisher_last_run",
+                 "state_topic": hb_topic, "value_template": "{{ value_json.time }}",
+                 "device_class": "timestamp", "device": device,
+                 "origin": {"name": "zfsrent-to-mqtt"}}
+    pub.publish(f"{DISCOVERY_PREFIX}/sensor/{node}/publisher_last_run/config", entity_hb, retain=True)
+    pub.publish(hb_topic, {"time": epoch_iso(time.time())}, retain=True)
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dry-run", action="store_true", help="print instead of publishing")
+    ap.add_argument("--config", default=CONF)
+    a = ap.parse_args()
+    cfg = load_config(a.config)
+
+    state_file = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/zfsrent-to-mqtt"), "last.json")
+    try:
+        with open(state_file) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+
+    slot, problems, stale, streams = collect(cfg, state)
+
+    if not a.dry_run:
+        try:
+            os.makedirs(os.path.dirname(state_file), exist_ok=True)
+            with open(state_file + ".new", "w") as f:
+                json.dump(state, f)
+            os.replace(state_file + ".new", state_file)
+        except OSError as ex:
+            log(f"could not save {state_file}: {ex}", syslog.LOG_WARNING)
+
+    try:
+        pub = Publisher(cfg["mqtt"], f"{cfg['host']}-zfsrent", a.dry_run)
+    except (OSError, ConnectionError) as ex:
+        log(f"not published: {ex}", syslog.LOG_ERR)
+        return 1
+    publish(pub, cfg, slot, problems, stale, streams)
+    failures = pub.close()
+    for f in failures:
+        log(f"publish failed: {f}", syslog.LOG_ERR)
+    notes = problems + (stale or [])
+    log(f"published {pub.count} messages"
+        + (f"; PROBLEMS: {'; '.join(notes)}" if notes else "; all good"),
+        syslog.LOG_ERR if failures else syslog.LOG_WARNING if notes else syslog.LOG_INFO)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
