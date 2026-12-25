@@ -1,0 +1,157 @@
+---
+# Hourly btrbk backups of Cheetah's / and /home to winston.
+# Only included on that host, see setup_linux_vm.yaml. Vault note:
+# "HowTo - btrbk Backup of Cheetah".
+#
+# Needs / and /home both on btrfs (/home was converted by hand, 2026-12-24).
+# The winston side is set up by hand: the zvol naspool1/nas_hdd/cheetah-backup
+# mounted at /srv/btrbk, and this host's key in root's authorized_keys (the
+# last task prints the line).
+
+- name: Read the filesystem types of / and /home
+  command: findmnt -no FSTYPE,UUID {{ item }}
+  loop: [/, /home]
+  register: btrbk_fs
+  changed_when: false
+  check_mode: no
+
+- name: Require btrfs on / and /home
+  assert:
+    that: item.stdout.split()[0] == 'btrfs'
+    fail_msg: "{{ item.item }} is not btrfs; btrbk cannot snapshot it"
+    quiet: true
+  loop: "{{ btrbk_fs.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Set up btrbk
+  become: yes
+  block:
+
+  - name: Install btrbk
+    package:
+      name: [btrbk, rsync]
+      state: present
+
+  # btrbk works from the top level of each filesystem, not from the mounted
+  # subvolume.
+  - name: Mount the top level of each btrfs filesystem
+    ansible.posix.mount:
+      path: /mnt/btr_pool/{{ item.name }}
+      src: UUID={{ item.uuid }}
+      fstype: btrfs
+      opts: subvolid=5,noatime
+      state: mounted
+    loop:
+      - { name: root, uuid: "{{ btrbk_fs.results[0].stdout.split()[1] }}" }
+      - { name: home, uuid: "{{ btrbk_fs.results[1].stdout.split()[1] }}" }
+
+  - name: Create the snapshot and /boot copy directories
+    file:
+      path: "{{ item }}"
+      state: directory
+      mode: '0755'
+    loop:
+      - /mnt/btr_pool/root/btrbk_snapshots
+      - /mnt/btr_pool/home/btrbk_snapshots
+      - /var/backups/boot
+
+  - name: Create the key directories
+    file:
+      path: "{{ item }}"
+      state: directory
+      mode: '0700'
+    loop:
+      - /etc/btrbk/ssh
+      - /root/.ssh
+
+  - name: Generate the key btrbk uses to reach winston
+    command: ssh-keygen -q -t ed25519 -N '' -C 'root@cheetah btrbk' -f /etc/btrbk/ssh/id_ed25519
+    args:
+      creates: /etc/btrbk/ssh/id_ed25519
+
+  - name: Pin winston's host key
+    known_hosts:
+      path: /root/.ssh/known_hosts
+      name: winston.human.home
+      key: winston.human.home ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEWBEtxrBDWLtHowor17u9845No9p3cS8HxqJ55DgsUj
+
+  - name: Configure btrbk
+    copy:
+      dest: /etc/btrbk/btrbk.conf
+      mode: '0644'
+      content: |
+        # Managed by ansible (linux/includes/btrbk_cheetah.yaml)
+        # Cheetah -> winston. See the vault note "HowTo - btrbk Backup of Cheetah"
+        transaction_log         /var/log/btrbk.log
+        timestamp_format        long
+        snapshot_dir            btrbk_snapshots
+
+        snapshot_preserve_min   latest
+        target_preserve_min     latest
+        target_preserve         14d 8w 6m
+
+        ssh_identity            /etc/btrbk/ssh/id_ed25519
+        ssh_user                root
+
+        volume /mnt/btr_pool/root
+          snapshot_preserve     24h 7d
+          subvolume @rootfs
+            snapshot_name       root
+            target              ssh://winston.human.home/srv/btrbk/cheetah
+
+        volume /mnt/btr_pool/home
+          snapshot_preserve     36h 14d
+          subvolume @home
+            snapshot_name       home
+            target              ssh://winston.human.home/srv/btrbk/cheetah
+
+  - name: Create the systemd drop-in directories
+    file:
+      path: /etc/systemd/system/{{ item }}.d
+      state: directory
+      mode: '0755'
+    loop: [btrbk.service, btrbk.timer]
+
+  - name: Copy /boot into / before each run
+    copy:
+      dest: /etc/systemd/system/btrbk.service.d/boot-copy.conf
+      mode: '0644'
+      content: |
+        # Managed by ansible (linux/includes/btrbk_cheetah.yaml)
+        # /boot and /boot/efi can't be snapshotted; copy them into / first
+        [Service]
+        ExecStartPre=/usr/bin/rsync -rltD --delete /boot/ /var/backups/boot/
+    register: btrbk_service_dropin
+
+  - name: Run btrbk hourly
+    copy:
+      dest: /etc/systemd/system/btrbk.timer.d/hourly.conf
+      mode: '0644'
+      content: |
+        # Managed by ansible (linux/includes/btrbk_cheetah.yaml)
+        [Timer]
+        OnCalendar=
+        OnCalendar=hourly
+        Persistent=true
+    register: btrbk_timer_dropin
+
+  - name: Enable the timer
+    systemd:
+      name: btrbk.timer
+      enabled: true
+      state: "{{ 'restarted' if btrbk_timer_dropin is changed else 'started' }}"
+      daemon_reload: "{{ btrbk_service_dropin is changed or btrbk_timer_dropin is changed }}"
+
+  - name: Read the public key
+    slurp:
+      src: /etc/btrbk/ssh/id_ed25519.pub
+    register: btrbk_pub
+    when: not ansible_check_mode
+
+  - name: Show the line winston needs in /root/.ssh/authorized_keys
+    debug:
+      msg: >-
+        command="/usr/share/btrbk/scripts/ssh_filter_btrbk.sh -l --target --delete
+        --info -p /srv/btrbk/cheetah",restrict {{ btrbk_pub.content | b64decode | trim }}
+    when: not ansible_check_mode

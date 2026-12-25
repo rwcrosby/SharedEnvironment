@@ -43,3 +43,6 @@
   - import_tasks: includes/macbook8_1.yaml
     when: ansible_facts['product_name'] == 'MacBook8,1'
     tags: macbook8_1
+  - import_tasks: includes/btrbk_cheetah.yaml
+    when: ansible_facts['hostname'] == 'Cheetah'
+    tags: btrbk
