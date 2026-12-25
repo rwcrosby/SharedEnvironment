@@ -320,7 +320,7 @@ main() {
     case "$(hostname -s)" in
         zorro)   streams=(zorro:zorro incus1:incus1) ;;
         winston) streams=()
-                 for w in Home Users TimeMachine Obsidian couchdb nextcloud; do
+                 for w in Home Users TimeMachine Obsidian couchdb nextcloud cheetah-backup; do
                      streams+=("naspool1/nas_hdd/$w:nas_hdd/$w")
                  done ;;
         *)       die "no streams defined for host $(hostname -s)" ;;
